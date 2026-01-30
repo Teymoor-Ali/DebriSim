@@ -115,3 +115,22 @@ Developed in collaboration with:
 - Fraunhofer Institute  
 - University of Strathclyde  
 - European Space Agency
+
+### Citation
+```
+@inproceedings{Ali:25,
+author = {Teymoor Ali and Vasili Savitski and Andrew Campbell and Jaime Zabalza and Massimiliano Vasile and Marco Fossati and Paul Murray},
+booktitle = {Optica Imaging Congress 2025 (3D, DH, COSI, IS, pcAOP,RadIT)},
+journal = {Optica Imaging Congress 2025 (3D, DH, COSI, IS, pcAOP,RadIT)},
+keywords = {Calibration; Detectors; Optical design and fabrication; Photon counting; Sensors; Stochastic processes},
+pages = {JTu4A.17},
+publisher = {Optica Publishing Group},
+title = {Sensor Simulator for Observation of the Re-entry Spectral Signatures from Orbit},
+year = {2025},
+url = {https://opg.optica.org/abstract.cfm?URI=3D-2025-JTu4A.17},
+doi = {10.1364/3D.2025.JTu4A.17},
+abstract = {A simulation framework for satellite-based detection of atmospheric re-entry debris, integrating spectral synthesis, orbital propagation, and sensor modelling to predict IR/UV signatures and evaluate performance for debris tracking applications.},
+}
+```
+
+---
