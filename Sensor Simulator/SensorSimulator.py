@@ -39,12 +39,20 @@ import glob
 import json
 import csv
 import copy
+HSI_QE = 1.0  # Freya HSI frames already contain QE(lambda), applied per wavelength upstream
+
+
 def detect_emission_type_from_filename(filename):
     """
     Detect emission type from filename patterns.
-    Returns 'OI' for oxygen emission, 'Al' for aluminum emission, or 'Unknown' if not detected.
+    Returns 'HSI' for Freya slitless hyperspectral frames (expected electrons, QE already applied),
+    'OI' for oxygen emission, 'Al' for aluminum emission, or 'Unknown' if not detected.
     """
     filename_lower = filename.lower()
+    
+    # Freya HSI frames (written by freya_hsi.save_frame_products) are tagged _HSI_
+    if '_hsi_' in filename_lower or filename_lower.endswith('_hsi.fits'):
+        return 'HSI'
     
     # Check for aluminum patterns first (more specific)
     aluminum_patterns = ['ali_combined', 'ali', 'al_', '_al_', '_al.', 'aluminum']
@@ -65,6 +73,16 @@ def detect_emission_type_from_filename(filename):
         return 'OI'
         
     return 'Unknown'
+
+def qe_for_emission(emission_type, oi_qe, al_qe):
+    """QE to apply in Pyxel for a detected emission type (None = keep the YAML value)."""
+    if emission_type == 'HSI':
+        return HSI_QE
+    if emission_type == 'OI':
+        return oi_qe
+    if emission_type == 'Al':
+        return al_qe
+    return None
 
 def run_exposure_mode(config):
     try:
@@ -489,7 +507,7 @@ class SingleFrameWorker(QThread):
                 self.progress.emit("Updating detector QE...")
                 qe_updated = self.update_pyxel_detector_qe()
                 if qe_updated:
-                    applied_qe = self.oi_qe if self.detected_emission_type == 'OI' else self.al_qe
+                    applied_qe = qe_for_emission(self.detected_emission_type, self.oi_qe, self.al_qe)
                     self.progress.emit(f"Applied QE: {applied_qe:.3f} for {self.detected_emission_type} emission")
                 else:
                     self.progress.emit("QE update skipped (manual mode)")
@@ -538,7 +556,7 @@ class SingleFrameWorker(QThread):
             # Add emission info the same way as batch
             analysis_results['emission_type'] = self.detected_emission_type
             if self.auto_qe_enabled and self.detected_emission_type != 'Unknown':
-                analysis_results['applied_qe'] = self.oi_qe if self.detected_emission_type == "OI" else self.al_qe
+                analysis_results['applied_qe'] = qe_for_emission(self.detected_emission_type, self.oi_qe, self.al_qe)
             else:
                 analysis_results['applied_qe'] = "YAML"
             analysis_results['oi_qe_setting'] = self.oi_qe
@@ -574,7 +592,7 @@ class SingleFrameWorker(QThread):
             return False
             
         try:
-            target_qe = self.oi_qe if self.detected_emission_type == "OI" else self.al_qe
+            target_qe = qe_for_emission(self.detected_emission_type, self.oi_qe, self.al_qe)
             
             detector = None
             if hasattr(self.config, 'cmos_detector'):
@@ -809,6 +827,7 @@ class BatchProcessingWorker(QThread):
             'failed_files': 0,
             'oi_files_processed': 0,
             'al_files_processed': 0,
+            'hsi_files_processed': 0,
             'unknown_files_processed': 0,
             'total_peak_adu': 0,
             'total_center_adu': 0,
@@ -839,7 +858,7 @@ class BatchProcessingWorker(QThread):
                     
                     # Determine which QE to use
                     if self.auto_qe_enabled and detected_emission != 'Unknown':
-                        target_qe = self.oi_qe if detected_emission == 'OI' else self.al_qe
+                        target_qe = qe_for_emission(detected_emission, self.oi_qe, self.al_qe)
                         qe_info = f"Auto QE: {target_qe:.3f}"
                         # Update detector QE for this file
                         self.update_pyxel_detector_qe(detected_emission)
@@ -936,7 +955,7 @@ class BatchProcessingWorker(QThread):
             return False
             
         try:
-            target_qe = self.oi_qe if detected_emission == "OI" else self.al_qe
+            target_qe = qe_for_emission(detected_emission, self.oi_qe, self.al_qe)
             
             detector = None
             if hasattr(self.config, 'cmos_detector'):
@@ -974,6 +993,8 @@ class BatchProcessingWorker(QThread):
                 self.summary_stats['oi_files_processed'] += 1
             elif detected_emission == 'Al':
                 self.summary_stats['al_files_processed'] += 1
+            elif detected_emission == 'HSI':
+                self.summary_stats['hsi_files_processed'] += 1
             else:
                 self.summary_stats['unknown_files_processed'] += 1
             
@@ -1479,7 +1500,7 @@ class BatchProcessingTab(QWidget):
         
         try:
             npy_files = []
-            emission_counts = {'OI': 0, 'Al': 0, 'Unknown': 0}
+            emission_counts = {'OI': 0, 'Al': 0, 'HSI': 0, 'Unknown': 0}
             
             for root, dirs, files in os.walk(input_dir):
                 for file in files:
@@ -1513,6 +1534,8 @@ class BatchProcessingTab(QWidget):
                     item.setForeground(QColor('#0066cc'))
                 elif emission_type == 'Al':
                     item.setForeground(QColor('#cc6600'))
+                elif emission_type == 'HSI':
+                    item.setForeground(QColor('#008844'))
                 else:
                     item.setForeground(QColor('#cc0000'))
                 
@@ -1520,7 +1543,7 @@ class BatchProcessingTab(QWidget):
             
             # Update status with emission counts
             total_files = len(npy_files)
-            status_text = f"Found {total_files} files: {emission_counts['OI']} OI, {emission_counts['Al']} Al"
+            status_text = f"Found {total_files} files: {emission_counts['HSI']} HSI, {emission_counts['OI']} OI, {emission_counts['Al']} Al"
             if emission_counts['Unknown'] > 0:
                 status_text += f", {emission_counts['Unknown']} Unknown"
             
@@ -1557,17 +1580,19 @@ class BatchProcessingTab(QWidget):
             qe_text = "Auto QE per file" if auto_qe else "Manual QE"
             
             # Count emission types in current file list
-            oi_count = al_count = unknown_count = 0
+            oi_count = al_count = hsi_count = unknown_count = 0
             for i in range(self.file_list.count()):
                 item_text = self.file_list.item(i).text()
                 if '[OI]' in item_text:
                     oi_count += 1
                 elif '[Al]' in item_text:
                     al_count += 1
+                elif '[HSI]' in item_text:
+                    hsi_count += 1
                 else:
                     unknown_count += 1
             
-            status_text = f"Ready to process {self.file_list.count()} files ({oi_count} OI, {al_count} Al"
+            status_text = f"Ready to process {self.file_list.count()} files ({hsi_count} HSI, {oi_count} OI, {al_count} Al"
             if unknown_count > 0:
                 status_text += f", {unknown_count} Unknown"
             status_text += f") with {qe_text}"
@@ -1600,22 +1625,25 @@ class BatchProcessingTab(QWidget):
             return
         
         # Count emission types for confirmation dialog
-        oi_count = al_count = unknown_count = 0
+        oi_count = al_count = hsi_count = unknown_count = 0
         for i in range(self.file_list.count()):
             item_text = self.file_list.item(i).text()
             if '[OI]' in item_text:
                 oi_count += 1
             elif '[Al]' in item_text:
                 al_count += 1
+            elif '[HSI]' in item_text:
+                hsi_count += 1
             else:
                 unknown_count += 1
         
-        qe_info = f"Auto QE (OI:{oi_qe:.3f}, Al:{al_qe:.3f})" if auto_qe_enabled else "Manual QE from YAML"
+        qe_info = f"Auto QE (HSI:{HSI_QE:.1f}, OI:{oi_qe:.3f}, Al:{al_qe:.3f})" if auto_qe_enabled else "Manual QE from YAML"
         
         confirm_text = (f"Process all .npy files with automatic emission detection?\n\n"
                        f"Input: {input_dir}\n"
                        f"Output: {output_dir}\n"
                        f"Found: {self.file_list.count()} files\n"
+                       f"  • Freya HSI frames: {hsi_count} (QE = 1, already applied per wavelength)\n"
                        f"  • OI emission files: {oi_count}\n"
                        f"  • Al emission files: {al_count}")
         
@@ -1686,9 +1714,10 @@ class BatchProcessingTab(QWidget):
         auto_qe_enabled = summary_stats.get('auto_qe_enabled', False)
         oi_processed = summary_stats.get('oi_files_processed', 0)
         al_processed = summary_stats.get('al_files_processed', 0)
+        hsi_processed = summary_stats.get('hsi_files_processed', 0)
         
         qe_text = "Auto QE per file" if auto_qe_enabled else "Manual QE"
-        self.progress_label.setText(f"Batch complete ({qe_text}): {successful_count}/{total_count} successful ({oi_processed} OI, {al_processed} Al)")
+        self.progress_label.setText(f"Batch complete ({qe_text}): {successful_count}/{total_count} successful ({hsi_processed} HSI, {oi_processed} OI, {al_processed} Al)")
         self.progress_label.setStyleSheet("color: green; font-weight: bold; padding: 4px;")
         
         if self.parent_window and hasattr(self.parent_window, 'batch_process_button'):
@@ -1704,6 +1733,7 @@ class BatchProcessingTab(QWidget):
                 self, "Batch Complete",
                 f"Batch processing completed!\n\n"
                 f"QE Mode: {qe_mode_text}\n"
+                f"HSI frames processed: {hsi_processed}\n"
                 f"OI files processed: {oi_processed}\n"
                 f"Al files processed: {al_processed}\n"
                 f"Successful: {successful_count}/{total_count}\n"
@@ -1971,7 +2001,9 @@ class LoadImageTab(QWidget):
         btn_layout.addWidget(self.load_fits_btn)
         control_layout.addLayout(btn_layout)
         
-        info_label = QLabel("Load NumPy (.npy) or FITS (.fits) files. Emission type (OI/Al) will be automatically detected from filename.")
+        info_label = QLabel("Load NumPy (.npy) or FITS (.fits) files. The type is detected from the filename: "
+                            "Freya HSI frames (*_HSI_electrons.npy) run with QE = 1 because QE(λ) is already applied; "
+                            "legacy OI/Al images use the QE values below.")
         info_label.setStyleSheet("color: blue; font-style: italic;")
         info_label.setWordWrap(True)
         control_layout.addWidget(info_label)
@@ -2065,6 +2097,9 @@ class LoadImageTab(QWidget):
         elif self.detected_emission_type == 'Al':
             self.emission_detection_label.setText("Al (395.0 nm)")
             self.emission_detection_label.setStyleSheet("font-weight: bold; color: #cc6600;")
+        elif self.detected_emission_type == 'HSI':
+            self.emission_detection_label.setText("Freya HSI frame (QE already applied → Pyxel QE = 1)")
+            self.emission_detection_label.setStyleSheet("font-weight: bold; color: #008844;")
         else:
             self.emission_detection_label.setText("Unknown - check filename")
             self.emission_detection_label.setStyleSheet("font-weight: bold; color: #cc0000;")
@@ -2236,7 +2271,7 @@ class LoadImageTab(QWidget):
             emission_type, oi_qe, al_qe, auto_qe_enabled = self.get_qe_settings()
             
             if auto_qe_enabled and emission_type != 'Unknown':
-                applied_qe = oi_qe if emission_type == "OI" else al_qe
+                applied_qe = qe_for_emission(emission_type, oi_qe, al_qe)
                 qe_text = f"QE: {applied_qe:.3f}"
             else:
                 qe_text = "Manual QE" if not auto_qe_enabled else "Unknown emission - Manual QE"
@@ -3286,7 +3321,7 @@ class MainWindow(QMainWindow):
             self.worker.start()
             
             if auto_qe_enabled and detected_emission_type != 'Unknown':
-                applied_qe = oi_qe if detected_emission_type == 'OI' else al_qe
+                applied_qe = qe_for_emission(detected_emission_type, oi_qe, al_qe)
                 qe_mode = f"QE: {applied_qe:.3f}"
             else:
                 qe_mode = "Manual QE"

@@ -1,0 +1,75 @@
+# =====================================================================
+# Freya slitless hyperspectral camera  -  values from PUBLIC sources
+# =====================================================================
+# What is published about FREYA (checked Dec 2026) and what is still a guess.
+# Each value is tagged:
+#   PUBLIC      - stated in a public source (see the list at the end)
+#   BEST GUESS  - inferred from public material, must be confirmed by the partners
+#   PLACEHOLDER - nothing published; carried over from freya_placeholder.yml
+# Load it in the GUIs with "Load config...".  Set `status: final` only once the
+# Czech partners have confirmed every value.
+#
+# Ideal optical system (no aberrations) as agreed for phase 1.
+# =====================================================================
+name: Freya slitless HSI (public info)
+status: public-partial
+notes: >
+  2U camera, about 1 kg, about 6 W (Ferus slides).  Transmission grating in front
+  of a custom fused-silica UV objective with a low f-number, 230-950 nm, UV
+  global-shutter CMOS (chip 200-1100 nm).  Flown on the MORANA stratospheric
+  balloons (Dec 2024): 0.1 s frames, Geminid meteor of -6.6 mag recorded from 140 km.
+  Unknown: focal length, aperture, groove density (the slide label "R=1000" may be
+  1000 lines/mm or a resolving power), blaze, sensor model / pixels / QE.
+
+optics:
+  # BEST GUESS.  With 1000 lines/mm the first order spreads 230-950 nm over 13-72 deg,
+  # so the whole spectrum only fits on the sensor with a short focal length.  The team's
+  # ground meteor spectrographs use 1000 lines/mm with 3-8 mm f/1.0 lenses.
+  # f = 8 mm on this sensor: 230 nm at 126 px and 950 nm at 1618 px from the zeroth
+  # order, about 1.1 nm/px at 550 nm.  Aperture f/1.0 ("low f-number").
+  aperture_diameter_m: 0.008       # BEST GUESS (f/1.0) - the biggest unknown for SNR
+  focal_length_m: 0.008            # BEST GUESS
+  # Fused-silica UV optics (PUBLIC); transmission curve not published
+  transmission: 1.0                # PLACEHOLDER (ideal optics)
+  psf_model: diffraction           # ideal optics (phase-1 assumption)
+  extra_blur_sigma_px: 0.0
+
+grating:
+  groove_density_lpmm: 1000        # BEST GUESS (slide: "Grating (R=1000)")
+  # Transmission grating in front of the objective (PUBLIC: optics diagram and
+  # balloon payload drawings) = objective grating = collimated placement
+  placement: collimated            # PUBLIC
+  grating_to_sensor_m: 0.0
+  dispersion_angle_deg: 90         # PLACEHOLDER (along the long sensor axis)
+  # with 1000 lines/mm order 2 exists only below 500 nm (sin theta = 2 lambda / d)
+  orders: [-1, 0, 1, 2]
+  efficiency_model: blaze
+  # PLACEHOLDER.  Matters a lot for the UV: with a 550 nm blaze most light below
+  # ~350 nm goes into order 2, not order 1.
+  blaze_wavelength_nm: 550         # PLACEHOLDER
+  blaze_order: 1
+  peak_efficiency: 0.8             # PLACEHOLDER
+  constant_efficiency: {-1: 0.05, 0: 0.10, 1: 0.60, 2: 0.05}   # PLACEHOLDER
+
+sensor:
+  # UV-sensitive global-shutter CMOS, "chip for 200-1100 nm" (PUBLIC); model not published
+  pixel_pitch_um: 15.04            # PLACEHOLDER
+  width_px: 1596                   # PLACEHOLDER (columns, u axis)
+  height_px: 2392                  # PLACEHOLDER (rows, v axis)
+  quantum_efficiency:              # PLACEHOLDER (clamped to 0.70 below 395 nm and 0.30 above 777 nm)
+    wavelength_nm: [395.0, 777.3]
+    value: [0.70, 0.30]
+  shutter: global                  # PUBLIC
+
+simulation:
+  wavelength_min_nm: 230           # PUBLIC (optics 230-950 nm)
+  wavelength_max_nm: 950           # PUBLIC
+  continuum_samples_per_px: 2
+  pointing_offset_px: 0
+
+# Sources
+#  - M. Ferus, "Development of hyperspectral cameras for atmospheric plasma observation"
+#    (slides): https://stream.avcr.cz/vesmir-pro-lidstvo/industry/Ferus.pdf
+#  - AV CR press release, 23 Apr 2026: https://www.avcr.cz/export/sites/avcr.cz/.content/galerie-souboru/tiskove-zpravy/2026/UJH_hyperspektr-kam_230426.pdf
+#  - Uni Stuttgart IRS news, May 2026 (MORANA 3 Geminid: 22 km altitude, 140 km range)
+#  - Ground spectrographs of the same team (1000 lines/mm, 3-8 mm f/1.0): IMC 2015/2016 proceedings

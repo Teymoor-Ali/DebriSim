@@ -28,6 +28,12 @@ import shutil
 import threading
 import uuid
 
+# Freya slitless hyperspectral camera model (package at the repository root)
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from freya_hsi.qt_widgets import SingleFragmentHSITab
+
 try:
     import pyxel
     PYXEL_AVAILABLE = True
@@ -297,12 +303,36 @@ class ValidationMainWindow(QMainWindow):
             tabs.addTab(disabled_tab, "Pyxel Simulation (Disabled)")
             tabs.setTabEnabled(3, False)
         
+        # Freya slitless HSI: one fragment at a known range (uses the geometry and exposure
+        # from "Input & Parameters"); saved frames go to the Sensor Simulator with Freya_HSI.yml
+        self.hsi_tab = SingleFragmentHSITab(self.get_hsi_geometry, self.exposure_input.value,
+                                            geometry_setter=self.set_hsi_geometry)
+        tabs.addTab(self.hsi_tab, "Freya HSI (single fragment)")
+        
         main_layout.addWidget(tabs)
         
         self.status_label = QLabel("Ready to load emissions data")
         self.status_label.setStyleSheet("color: green; font-weight: bold; padding: 5px;")
         main_layout.addWidget(self.status_label)
     
+    def get_hsi_geometry(self):
+        """Optics/sensor geometry from the input tab, for the Freya HSI model"""
+        return {
+            "aperture_diameter_m": self.aperture_input.value(),
+            "focal_length_m": self.focal_length_input.value(),
+            "pixel_pitch_um": self.pixel_pitch_input.value(),
+            "width_px": self.sensor_width_input.value(),
+            "height_px": self.sensor_height_input.value(),
+        }
+
+    def set_hsi_geometry(self, geom):
+        """Apply the optics/sensor geometry of a loaded Freya YAML to the input tab"""
+        self.aperture_input.setValue(geom["aperture_diameter_m"])
+        self.focal_length_input.setValue(geom["focal_length_m"])
+        self.pixel_pitch_input.setValue(geom["pixel_pitch_um"])
+        self.sensor_width_input.setValue(int(geom["width_px"]))
+        self.sensor_height_input.setValue(int(geom["height_px"]))
+
     def create_input_tab(self):
         tab = QWidget()
         layout = QHBoxLayout(tab)
@@ -1742,6 +1772,8 @@ class ValidationMainWindow(QMainWindow):
             
             self.data_preview.setPlainText(preview_text)
             self.calculate_btn.setEnabled(True)
+            if hasattr(self, "hsi_tab"):
+                self.hsi_tab.set_emissions(self.emissions_df)
             self.status_label.setText(f"Loaded {len(self.emissions_df)} emission records with iteration support")
             self.status_label.setStyleSheet("color: green; font-weight: bold; padding: 5px;")
             

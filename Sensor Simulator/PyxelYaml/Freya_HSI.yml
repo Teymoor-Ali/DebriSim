@@ -1,0 +1,129 @@
+# =====================================================================
+# Pyxel configuration for Freya slitless HSI frames (*_HSI_electrons.npy)
+# =====================================================================
+# The HSI frames written by the Satellite / Manual simulators contain the
+# EXPECTED PHOTO-ELECTRONS per pixel: lens transmission, grating order
+# efficiency and QE(lambda) have already been applied per wavelength, because
+# a slitless pixel mixes light of many wavelengths and a single Pyxel QE
+# cannot represent that.  Therefore:
+#   * quantum_efficiency = 1 here (the Sensor Simulator also forces QE = 1
+#     for files tagged _HSI_ when "auto QE" is on);
+#   * Poisson shot noise on these "photons" is statistically identical to
+#     shot noise on the real photons followed by binomial QE sampling.
+#
+# Detector numbers are PLACEHOLDERS copied from NonACC.yml until the Czech
+# partners provide the sensor datasheet.  Geometry must match the HSI frame
+# (rows = height_px, cols = width_px in freya_hsi/freya_placeholder.yml).
+# =====================================================================
+
+cmos_detector:
+  geometry:
+    row: 2392                          # PLACEHOLDER pixel (sensor height)
+    col: 1596                          # PLACEHOLDER pixel (sensor width)
+    pixel_horz_size: 15.04             # PLACEHOLDER um
+    pixel_vert_size: 15.04             # PLACEHOLDER um
+    total_thickness: 40.0              # um
+  characteristics:
+    quantum_efficiency: 1.0            # keep at 1: QE(lambda) already applied in the HSI frame
+    adc_bit_resolution: 16             # PLACEHOLDER bits
+    adc_voltage_range: [0.0, 10.0]     # V
+    charge_to_volt_conversion: 1.0e-6  # PLACEHOLDER V/e
+    pre_amplification: 50              # PLACEHOLDER V/V
+    full_well_capacity: 51000          # PLACEHOLDER e
+  environment:
+    temperature: 300                   # PLACEHOLDER K
+
+pipeline:
+  # =========================
+  # PHOTON COLLECTION STAGE
+  # =========================
+  photon_collection:
+    - name: load_image
+      func: pyxel.models.photon_collection.load_image
+      enabled: true
+      arguments:
+        image_file: "hsi_frame.fits"   # replaced by the Sensor Simulator at run time
+        multiplier: 1
+        time_scale: 1                  # the frame already integrates the exposure time
+        convert_to_photons: false
+        bit_resolution: 16
+        align: center
+
+    - name: shot_noise
+      func: pyxel.models.photon_collection.shot_noise
+      enabled: true
+      arguments:
+        type: "poisson"
+        seed: null
+
+  # =========================
+  # CHARGE GENERATION STAGE
+  # =========================
+  charge_generation:
+    - name: convert_photons
+      func: pyxel.models.charge_generation.simple_conversion
+      enabled: true
+      arguments:
+        quantum_efficiency: 1.0        # see header: QE(lambda) is already in the frame
+        binomial_sampling: false
+        seed: null
+
+    - name: dark_current
+      func: pyxel.models.charge_generation.simple_dark_current
+      enabled: false                   # enable once the sensor value is known
+      arguments:
+        dark_rate: 1                   # PLACEHOLDER e-/pixel/s
+        seed: null
+
+  # =========================
+  # CHARGE COLLECTION STAGE
+  # =========================
+  charge_collection:
+    - name: simple_collection
+      func: pyxel.models.charge_collection.simple_collection
+      enabled: true
+
+    - name: full_well
+      func: pyxel.models.charge_collection.simple_full_well
+      enabled: true
+
+  # =========================
+  # CHARGE MEASUREMENT STAGE
+  # =========================
+  charge_measurement:
+    - name: amplify_signal
+      func: pyxel.models.charge_measurement.simple_measurement
+      enabled: true
+      arguments:
+        gain: null
+
+    - name: readout_noise
+      func: pyxel.models.charge_measurement.output_node_noise_cmos
+      enabled: false                   # enable once the sensor value is known
+      arguments:
+        readout_noise: 5.0             # PLACEHOLDER e- mean
+        readout_noise_std: 1.0         # PLACEHOLDER e-
+        seed: null
+
+  # =========================
+  # READOUT ELECTRONICS STAGE
+  # =========================
+  readout_electronics:
+    - name: amplifier
+      func: pyxel.models.readout_electronics.simple_amplifier
+      enabled: true
+
+    - name: digitize
+      func: pyxel.models.readout_electronics.simple_adc
+      enabled: true
+      arguments:
+        data_type: uint16
+
+# =========================
+# EXPOSURE CONFIGURATION
+# =========================
+exposure:
+  readout:
+    times: [1]                         # one readout; exposure time is already in the frame
+    non_destructive: false
+    start_time: 0.0

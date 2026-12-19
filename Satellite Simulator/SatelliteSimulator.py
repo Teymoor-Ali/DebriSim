@@ -21,13 +21,28 @@ from PyQt5.QtWidgets import (
     QFormLayout, QDoubleSpinBox, QSpinBox, QListWidget, QTabWidget, QGroupBox,
     QTableWidget, QTableWidgetItem, QFileDialog, QMessageBox, QDateTimeEdit, QFrame,
     QStackedLayout, QCheckBox, QComboBox, QScrollArea, QSizePolicy, QTextEdit, QDialog,
-    QProgressBar,QLineEdit 
+    QProgressBar,QLineEdit, QStackedWidget
 )
 #from qt_material import apply_stylesheet
 import pyqtgraph as pg
 import pyqtgraph.opengl as gl
 import matplotlib.image as mpimg
 import json
+import re
+
+# Freya slitless hyperspectral camera model (package at the repository root)
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from freya_hsi import (LineCatalogue, render_frame, extract_trace, dispersion_summary,
+                       max_dispersion_offset_px, apply_pointing_offset, simplified_background,
+                       source_from_row, save_frame_products, HSI_TAG)
+from freya_hsi.qt_widgets import HSIConfigPanel, display_array, draw_spectrum
+
+
+def _safe_filename(text):
+    """Replace characters that are awkward in file names"""
+    return re.sub(r'[^A-Za-z0-9._-]+', '_', str(text)).strip('_') or "unnamed"
 
 # Path to your Blue Marble texture
 EARTH_TEXTURE_PATH = r"C:/Users/cib24188/Desktop/Projects/ESA/earth.jpg"
@@ -1939,6 +1954,10 @@ class EmissionsTab(QWidget):
         lay = QVBoxLayout(self)
         btn = QPushButton("Load Emissions…"); btn.clicked.connect(self.load)
         lay.addWidget(btn)
+        self.info_label = QLabel("Emission columns are matched against the Freya line catalogue "
+                                 "(freya_hsi/line_catalogue.yml).")
+        self.info_label.setWordWrap(True)
+        lay.addWidget(self.info_label)
         self.table = QTableWidget()
         self.table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         lay.addWidget(self.table)
@@ -1953,40 +1972,52 @@ class EmissionsTab(QWidget):
             df = pd.read_csv(p) if p.lower().endswith('.csv') else pd.read_excel(p)
             if 'Iter' in df.columns:
                 df.rename(columns={'Iter':'Iteration'}, inplace=True)
-            
-            emission_keys = [
-                "OI_emissions_atomic",
-                "AlI_1_emissions_atomic",
-                "AlI_2_emissions_atomic"
-            ]
-            
+
             req_cols = ["Iteration", "Assembly_ID"]
-            
-            found_emission_keys = [key for key in emission_keys if key in df.columns]
-            
             missing_req = [c for c in req_cols if c not in df.columns]
             if missing_req:
-                QMessageBox.warning(self, "Missing Required Columns", 
+                QMessageBox.warning(self, "Missing Required Columns",
                                     f"Missing essential columns for merging: {', '.join(missing_req)}")
                 return
-            
-            if not found_emission_keys:
-                QMessageBox.warning(self, "Missing Emission Columns", 
-                                    f"No recognized emission columns found. Expected at least one of: {', '.join(emission_keys)}")
-            
-            columns_to_use = req_cols + found_emission_keys
-            columns_to_use = [col for col in columns_to_use if col in df.columns]
+
+            # Keep every emission-like column (the line catalogue decides which ones are used, and can be
+            # swapped in the Photon Conv. tab) plus the optional grey-body continuum columns.
+            try:
+                catalogue = LineCatalogue.default()
+            except Exception as e_cat:
+                print(f"Warning: could not load the line catalogue: {e_cat}")
+                catalogue = LineCatalogue([])
+            known, unknown = catalogue.classify_columns(df.columns)
+            cont = catalogue.continuum_columns
+            continuum_cols = [c for c in (cont.temperature_K, cont.area_m2, cont.emissivity) if c in df.columns]
+            emission_like = [c for c in df.columns if c not in req_cols and (c in known or c in unknown)]
+
+            if not known and not catalogue.continuum_columns_present(df.columns):
+                QMessageBox.warning(self, "Missing Emission Columns",
+                                    f"No emission columns match the line catalogue. Expected at least one of: "
+                                    f"{', '.join(catalogue.columns())}")
+
+            columns_to_use = req_cols + emission_like + continuum_cols
             self.df = df[columns_to_use].copy()
-            
+            for col in emission_like + continuum_cols:
+                self.df[col] = pd.to_numeric(self.df[col], errors='coerce')
+
+            info = [f"Recognised lines: {', '.join(catalogue.label(c) for c in known) if known else 'none'}"]
+            if unknown:
+                info.append(f"Not in line catalogue (ignored unless you load a catalogue with them): {', '.join(unknown)}")
+            info.append("Thermal continuum columns: " + (", ".join(continuum_cols) if catalogue.continuum_columns_present(df.columns) else "none"))
+            self.info_label.setText("\n".join(info))
+            self.info_label.setStyleSheet("color: #b35900;" if unknown else "color: #1b5e20;")
+
             self.table.clear()
             self.table.setRowCount(len(self.df))
             self.table.setColumnCount(len(columns_to_use))
             self.table.setHorizontalHeaderLabels(columns_to_use)
-            
+
             for i, (_, row_data) in enumerate(self.df.iterrows()):
                 for j, c in enumerate(columns_to_use):
                     self.table.setItem(i, j, QTableWidgetItem(str(row_data[c])))
-                    
+
             self.table.resizeColumnsToContents()
         except Exception as e:
             QMessageBox.critical(self, "Error Loading Emissions", f"Could not load or process emissions file: {str(e)}")
@@ -2007,88 +2038,57 @@ class PhotonConversionTab(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.sat_tab, self.debris_tab, self.em_tab, self.viz_tab = sat_tab, debris_tab, em_tab, viz_tab
         self.debris_tab.debrisDataChanged.connect(self.handle_debris_data_change_for_photon)
-        
+
         # Connect to viz tab time changes for automatic timestep updates
         self.viz_tab.timeChanged.connect(self._on_viz_time_changed)
-        
+
         main = QVBoxLayout(self)
         top = QHBoxLayout()
         pg.setConfigOption('imageAxisOrder', 'row-major')
         pg.setConfigOption('useNumba', False)
-        
-        # Create dual image view layout
+
+        # Dual view: each side shows one image product of the dispersed frame, or the
+        # extracted spectrum of the tracked fragment
+        views_column = QVBoxLayout()
         image_container = QHBoxLayout()
-        
-        # Left image view
-        left_image_widget = QWidget()
-        left_image_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        left_image_layout = QVBoxLayout(left_image_widget)
-        left_image_layout.setContentsMargins(5, 5, 5, 5)
-        
-        left_label = QLabel("Left View")
-        left_label.setAlignment(Qt.AlignCenter)
-        left_image_layout.addWidget(left_label)
-        
-        self.display_selector_left = QComboBox()
-        self.display_selector_left.addItem("OI (777.4 nm)", "OI_emissions_atomic")
-        self.display_selector_left.addItem("AlI_1 (e.g. 394.4nm)", "AlI_1_emissions_atomic")
-        self.display_selector_left.addItem("AlI_2 (e.g. 396.1nm)", "AlI_2_emissions_atomic")
-        self.display_selector_left.addItem("Combined AlI", "combined_al")
-        self.display_selector_left.setEnabled(False)
-        left_image_layout.addWidget(self.display_selector_left)
-        
-        self.imv_left = pg.ImageView()
-        self.imv_left.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.imv_left.ui.roiBtn.hide()
-        self.imv_left.ui.menuBtn.hide()
-        left_image_layout.addWidget(self.imv_left)
-        
-        # Right image view  
-        right_image_widget = QWidget()
-        right_image_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        right_image_layout = QVBoxLayout(right_image_widget)
-        right_image_layout.setContentsMargins(5, 5, 5, 5)
-        
-        right_label = QLabel("Right View")
-        right_label.setAlignment(Qt.AlignCenter)
-        right_image_layout.addWidget(right_label)
-        
-        self.display_selector_right = QComboBox()
-        self.display_selector_right.addItem("OI (777.4 nm)", "OI_emissions_atomic")
-        self.display_selector_right.addItem("AlI_1 (e.g. 394.4nm)", "AlI_1_emissions_atomic")
-        self.display_selector_right.addItem("AlI_2 (e.g. 396.1nm)", "AlI_2_emissions_atomic") 
-        self.display_selector_right.addItem("Combined AlI", "combined_al")
-        self.display_selector_right.setCurrentIndex(3)  # Default to Combined AlI
-        self.display_selector_right.setEnabled(False)
-        right_image_layout.addWidget(self.display_selector_right)
-        
-        self.imv_right = pg.ImageView()
-        self.imv_right.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.imv_right.ui.roiBtn.hide()
-        self.imv_right.ui.menuBtn.hide()
-        right_image_layout.addWidget(self.imv_right)
-        
-        image_container.addWidget(left_image_widget)
-        image_container.addWidget(right_image_widget)
-        
-        top.addLayout(image_container, 3)
-        
-        # Controls form
+        (self.display_selector_left, self.view_stack_left,
+         self.imv_left, self.plot_left) = self._make_view("Left View", image_container)
+        (self.display_selector_right, self.view_stack_right,
+         self.imv_right, self.plot_right) = self._make_view("Right View", image_container)
+        views_column.addLayout(image_container, 1)
+
+        display_opts = QHBoxLayout()
+        self.log_display = QCheckBox("Log display")
+        self.log_display.setToolTip("Display log10(1 + value); saved data are not affected")
+        self.log_display.toggled.connect(lambda _: (self.update_display("left"), self.update_display("right")))
+        self.spec_order = QSpinBox(); self.spec_order.setRange(-5, 5); self.spec_order.setValue(1)
+        self.spec_order.setToolTip("Diffraction order whose trace is extracted for the tracked fragment")
+        self.spec_halfwidth = QSpinBox(); self.spec_halfwidth.setRange(0, 50); self.spec_halfwidth.setValue(2)
+        self.spec_halfwidth.setSuffix(" px")
+        self.spec_halfwidth.setToolTip("Cross-dispersion half-width of the extraction aperture")
+        display_opts.addWidget(self.log_display)
+        display_opts.addSpacing(20)
+        display_opts.addWidget(QLabel("Spectrum: order"))
+        display_opts.addWidget(self.spec_order)
+        display_opts.addWidget(QLabel("aperture ±"))
+        display_opts.addWidget(self.spec_halfwidth)
+        display_opts.addStretch()
+        views_column.addLayout(display_opts)
+        top.addLayout(views_column, 3)
+
+        # Controls form (scrollable)
         form_group = QGroupBox("Controls")
-        form_group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
-        form_group.setMinimumWidth(350)
-        form_group.setMaximumWidth(450)
         form = QFormLayout(form_group)
-        
+
         # Satellite selection
         self.sat_selector = QComboBox()
         self.update_satellite_list()
         form.addRow("Select Satellite:", self.sat_selector)
-        
+
         # Debris tracking selection
         self.tracked_debris = QComboBox()
         form.addRow("Track Debris ID:", self.tracked_debris)
-        
+
         # Refresh buttons
         refresh_layout = QHBoxLayout()
         self.refresh_sats_btn = QPushButton("Refresh Satellites")
@@ -2098,143 +2098,112 @@ class PhotonConversionTab(QWidget):
         refresh_layout.addWidget(self.refresh_sats_btn)
         refresh_layout.addWidget(self.refresh_debris_btn)
         form.addRow(refresh_layout)
-        
+
         self.sat_tab.satsChanged.connect(self.update_satellite_list)
-        
+
         # Separator
         line = QFrame(); line.setFrameShape(QFrame.HLine); line.setFrameShadow(QFrame.Sunken)
         form.addRow(line)
-        
-        # Physical parameters
-        self.ap = QDoubleSpinBox(); self.ap.setDecimals(3); self.ap.setValue(0.04); self.ap.setSuffix(" m"); self.ap.setRange(0.001, 100)  
-        self.fl = QDoubleSpinBox(); self.fl.setDecimals(3); self.fl.setValue(0.05); self.fl.setSuffix(" m"); self.fl.setRange(0.001, 100)  
+
+        # Optics and sensor geometry (shared with the Visibility Analysis tab)
+        self.ap = QDoubleSpinBox(); self.ap.setDecimals(3); self.ap.setValue(0.04); self.ap.setSuffix(" m"); self.ap.setRange(0.001, 100)
+        self.fl = QDoubleSpinBox(); self.fl.setDecimals(3); self.fl.setValue(0.05); self.fl.setSuffix(" m"); self.fl.setRange(0.001, 100)
         self.pp = QDoubleSpinBox(); self.pp.setDecimals(2); self.pp.setValue(15.04); self.pp.setSuffix(" µm"); self.pp.setRange(0.1, 100)
-        
+
         self.sensor_width = QSpinBox(); self.sensor_width.setRange(100, 20000); self.sensor_width.setValue(1596); self.sensor_width.setSuffix(" px")
         self.sensor_height = QSpinBox(); self.sensor_height.setRange(100, 20000); self.sensor_height.setValue(2392); self.sensor_height.setSuffix(" px")
-        
-        self.te = QDoubleSpinBox(); self.te.setDecimals(3); self.te.setValue(1.0); self.te.setSuffix(" s"); self.te.setRange(0.001, 3600)  
-        
-        # OI Parameters (grouped together)
-        self.qe_oi = QDoubleSpinBox(); self.qe_oi.setDecimals(3); self.qe_oi.setSingleStep(0.01); self.qe_oi.setValue(0.3); self.qe_oi.setRange(0.01, 1.0)  
-        self.ft_oi = QDoubleSpinBox(); self.ft_oi.setDecimals(3); self.ft_oi.setSingleStep(0.01); self.ft_oi.setValue(0.78); self.ft_oi.setRange(0.01, 1.0)  
-        self.ft_oi.setToolTip("Filter transmission efficiency for OI emissions")
-        self.lm_oi = QDoubleSpinBox(); self.lm_oi.setDecimals(1); self.lm_oi.setRange(100, 2000); self.lm_oi.setValue(777.3); self.lm_oi.setSuffix(" nm")
-        self.lm_oi.setSingleStep(1.0); self.lm_oi.setToolTip("OI emission wavelength")
-        
-        # Al Parameters (grouped together)
-        self.qe_al = QDoubleSpinBox(); self.qe_al.setDecimals(3); self.qe_al.setSingleStep(0.01); self.qe_al.setValue(0.7); self.qe_al.setRange(0.01, 1.0)  
-        self.ft_al = QDoubleSpinBox(); self.ft_al.setDecimals(3); self.ft_al.setSingleStep(0.01); self.ft_al.setValue(0.33); self.ft_al.setRange(0.01, 1.0)  
-        self.ft_al.setToolTip("Filter transmission efficiency for Al emissions")
-        self.lm_al = QDoubleSpinBox(); self.lm_al.setDecimals(1); self.lm_al.setRange(100, 2000); self.lm_al.setValue(395.0); self.lm_al.setSuffix(" nm")
-        self.lm_al.setSingleStep(1.0); self.lm_al.setToolTip("Al emission average wavelength")
 
-        # Add parameters to form in organized groups
+        self.te = QDoubleSpinBox(); self.te.setDecimals(3); self.te.setValue(1.0); self.te.setSuffix(" s"); self.te.setRange(0.001, 3600)
+
         for lbl, w in [
             ("Aperture [m]:", self.ap), ("Focal Length [m]:", self.fl), ("Pixel Pitch [µm]:", self.pp),
             ("Sensor Width [px]:", self.sensor_width), ("Sensor Height [px]:", self.sensor_height),
             ("Exposure Time [s]:", self.te),
         ]:
             form.addRow(lbl, w)
-        
-        # OI Parameters section
-        oi_separator = QFrame(); oi_separator.setFrameShape(QFrame.HLine); oi_separator.setFrameShadow(QFrame.Sunken)
-        form.addRow(oi_separator)
-        oi_label = QLabel("OI Emission Parameters")
-        oi_label.setStyleSheet("font-weight: bold; color: #ff6600;")
-        form.addRow(oi_label)
-        
-        form.addRow("OI Quantum Efficiency:", self.qe_oi)
-        form.addRow("OI Filter Transmission T:", self.ft_oi)
-        form.addRow("OI Wavelength λ [nm]:", self.lm_oi)
-        
-        # Al Parameters section
-        al_separator = QFrame(); al_separator.setFrameShape(QFrame.HLine); al_separator.setFrameShadow(QFrame.Sunken)
-        form.addRow(al_separator)
-        al_label = QLabel("Al Emission Parameters")
-        al_label.setStyleSheet("font-weight: bold; color: #6600ff;")
-        form.addRow(al_label)
-        
-        form.addRow("Al Quantum Efficiency:", self.qe_al)
-        form.addRow("Al Filter Transmission T:", self.ft_al)
-        form.addRow("Al Avg Wavelength λ [nm]:", self.lm_al)
-        
+
+        # Freya slitless HSI: grating, orders, PSF, curves (QE, transmission) and line catalogue
+        self.hsi_panel = HSIConfigPanel("Freya HSI (slitless grating)")
+        self.hsi_panel.set_geometry_provider(self._hsi_geometry)
+        self.hsi_panel.geometryLoaded.connect(self._apply_loaded_geometry)
+        base_cfg = self.hsi_panel.current_config()
+        self._apply_loaded_geometry({
+            "aperture_diameter_m": base_cfg.optics.aperture_diameter_m,
+            "focal_length_m": base_cfg.optics.focal_length_m,
+            "pixel_pitch_um": base_cfg.sensor.pixel_pitch_um,
+            "width_px": base_cfg.sensor.width_px,
+            "height_px": base_cfg.sensor.height_px,
+        })
+        for w in (self.ap, self.fl, self.pp, self.sensor_width, self.sensor_height):
+            w.valueChanged.connect(lambda _=None: self.hsi_panel.refresh())
+        form.addRow(self.hsi_panel)
+
         # Background illumination controls
         bg_separator = QFrame(); bg_separator.setFrameShape(QFrame.HLine); bg_separator.setFrameShadow(QFrame.Sunken)
         form.addRow(bg_separator)
-        
+
         self.enable_background = QCheckBox("Enable Background Illumination")
         self.enable_background.setChecked(False)
         form.addRow(self.enable_background)
-        
+
         self.background_intensity = QDoubleSpinBox()
         self.background_intensity.setDecimals(9)
         self.background_intensity.setRange(0.0, 1e12)  # Allow up to 1 trillion
         self.background_intensity.setValue(1e-6)  # Default: 1 µW/sr
         self.background_intensity.setSuffix(" W/sr")
         self.background_intensity.setEnabled(False)
-        self.background_intensity.setToolTip("Background radiance (watts per steradian)\nUses simple conversion without wavelength dependence\nTypical values:\n- Dark space: 1e-9 W/sr\n- Earth vicinity: 1e-6 W/sr\n- Bright Earth: 1e-3 W/sr")
+        self.background_intensity.setToolTip("Background radiance (simplified model, uniform over the sensor)\n"
+                                             "Uses 3e18 photons/W/s and band-averaged lens T x grating efficiency x QE\n"
+                                             "Typical values:\n- Dark space: 1e-9 W/sr\n- Earth vicinity: 1e-6 W/sr\n- Bright Earth: 1e-3 W/sr")
         form.addRow("Background Radiance:", self.background_intensity)
-        
+
         # Connect enable checkbox to enable/disable controls
         self.enable_background.toggled.connect(self.background_intensity.setEnabled)
-        
+
         # Output format controls
         output_separator = QFrame(); output_separator.setFrameShape(QFrame.HLine); output_separator.setFrameShadow(QFrame.Sunken)
         form.addRow(output_separator)
-        
+
         output_label = QLabel("Output Formats")
         output_label.setStyleSheet("font-weight: bold; color: #00aa44;")
         form.addRow(output_label)
-        
-        self.output_numpy = QCheckBox("Save NumPy arrays (.npy)")
+
+        self.output_numpy = QCheckBox("Save NumPy frame (_HSI_electrons.npy)")
         self.output_numpy.setChecked(True)
-        self.output_numpy.setToolTip("Save image arrays as NumPy .npy files")
+        self.output_numpy.setToolTip("2-D float32 expected photo-electrons per pixel - load this in the Sensor Simulator")
         form.addRow(self.output_numpy)
-        
-        self.output_fits = QCheckBox("Save FITS files (.fits)")
+
+        self.output_fits = QCheckBox("Save FITS (_HSI.fits)")
         self.output_fits.setChecked(False)
-        self.output_fits.setToolTip("Save image arrays as FITS files with metadata headers")
+        self.output_fits.setToolTip("Electrons (primary), PHOTONS image and PLACEMENTS table, grating keywords in the header")
         form.addRow(self.output_fits)
-        
-        # Save buttons in the form
-        save_layout = QHBoxLayout()
-        save_layout.setSpacing(2)
-        self.save_left_btn = QPushButton("Save Left")
-        self.save_right_btn = QPushButton("Save Right")
-        self.save_both_btn = QPushButton("Save Both")
-        
-        save_button_style = "padding: 3px; margin: 1px; font-size: 9px;"
-        self.save_left_btn.setStyleSheet(save_button_style)
-        self.save_right_btn.setStyleSheet(save_button_style)
-        self.save_both_btn.setStyleSheet(save_button_style)
-        
-        for btn in [self.save_left_btn, self.save_right_btn, self.save_both_btn]:
-            btn.setMaximumHeight(22)
-            btn.setMinimumHeight(22)
-        
-        self.save_left_btn.setEnabled(False); self.save_right_btn.setEnabled(False); self.save_both_btn.setEnabled(False)
-        self.save_left_btn.clicked.connect(lambda: self.save_results("left"))
-        self.save_right_btn.clicked.connect(lambda: self.save_results("right"))
-        self.save_both_btn.clicked.connect(lambda: self.save_results("both"))
-        save_layout.addWidget(self.save_left_btn); save_layout.addWidget(self.save_right_btn); save_layout.addWidget(self.save_both_btn)
-        form.addRow("Save Results:", save_layout)
-        
-        top.addWidget(form_group, 1)
+
+        self.save_frame_btn = QPushButton("Save HSI Frame…")
+        self.save_frame_btn.setEnabled(False)
+        self.save_frame_btn.setToolTip("Save the frame, line placements, per-fragment results, extracted spectrum and metadata")
+        self.save_frame_btn.clicked.connect(self.save_hsi_frame)
+        form.addRow(self.save_frame_btn)
+
+        form_scroll = QScrollArea()
+        form_scroll.setWidgetResizable(True)
+        form_scroll.setWidget(form_group)
+        form_scroll.setMinimumWidth(380)
+        form_scroll.setMaximumWidth(480)
+        top.addWidget(form_scroll, 1)
         main.addLayout(top)
-        
+
         # Controls below images - single frame and batch processing side by side
         controls_below = QHBoxLayout()
         controls_below.setSpacing(10)
         controls_below.setContentsMargins(5, 5, 5, 5)
-        
+
         # Single Frame Controls
         single_frame_group = QGroupBox("Single Frame")
         single_frame_group.setMaximumWidth(300)
         single_frame_layout = QFormLayout(single_frame_group)
         single_frame_layout.setVerticalSpacing(3)
         single_frame_layout.setContentsMargins(8, 8, 8, 8)
-        
+
         # Timestep selection
         self.single_frame_timestep = QDoubleSpinBox()
         self.single_frame_timestep.setDecimals(1)
@@ -2243,122 +2212,269 @@ class PhotonConversionTab(QWidget):
         self.single_frame_timestep.setMinimumWidth(100)
         self.single_frame_timestep.setToolTip("Auto-syncs with visualization time changes")
         single_frame_layout.addRow("Debris Timestep:", self.single_frame_timestep)
-        
+
         # Buttons
         buttons_layout = QHBoxLayout()
         buttons_layout.setSpacing(3)
-        
+
         self.generate_single_frame_btn = QPushButton("Compute")
         self.generate_single_frame_btn.setStyleSheet("background-color: #0088cc; font-weight: bold; padding: 4px; font-size: 11px;")
         self.generate_single_frame_btn.setMinimumHeight(28)
         self.generate_single_frame_btn.setMaximumHeight(28)
-        self.generate_single_frame_btn.clicked.connect(self.generate_single_frame_dual)
+        self.generate_single_frame_btn.clicked.connect(self.generate_single_frame)
         buttons_layout.addWidget(self.generate_single_frame_btn)
-        
+
         self.check_visibility_btn = QPushButton("Visibility")
         self.check_visibility_btn.setStyleSheet("background-color: #00aa44; font-weight: bold; padding: 4px; font-size: 11px;")
         self.check_visibility_btn.setMinimumHeight(28)
         self.check_visibility_btn.setMaximumHeight(28)
         self.check_visibility_btn.clicked.connect(self.check_debris_visibility_timeline)
         buttons_layout.addWidget(self.check_visibility_btn)
-        
+
         single_frame_layout.addRow(buttons_layout)
-        
+
         # Batch Processing Section
         batch_group = QGroupBox("Batch Processing")
         batch_group.setMaximumWidth(350)
         batch_layout = QFormLayout(batch_group)
         batch_layout.setContentsMargins(8, 8, 8, 8)
         batch_layout.setVerticalSpacing(3)
-        
+
         # NEW: Satellite handoff checkbox
         self.enable_satellite_handoff = QCheckBox("Enable Multi-Satellite Handoff")
         self.enable_satellite_handoff.setChecked(False)
         self.enable_satellite_handoff.setToolTip("Automatically switch satellites when current one loses sight")
         batch_layout.addRow(self.enable_satellite_handoff)
-        
+
         self.batch_process_btn = QPushButton("Track Main Body + Longest Survivor")
         self.batch_process_btn.setStyleSheet("background-color: #cc0088; font-weight: bold; padding: 4px; font-size: 10px;")
         self.batch_process_btn.setMinimumHeight(24)
         self.batch_process_btn.setMaximumHeight(24)
         self.batch_process_btn.clicked.connect(self.generate_batch_tracking)
         batch_layout.addRow(self.batch_process_btn)
-        
+
         self.batch_status_label = QLabel("Ready for batch processing")
         self.batch_status_label.setStyleSheet("color: green; font-size: 9px;")
         self.batch_status_label.setAlignment(Qt.AlignLeft)
         batch_layout.addRow(self.batch_status_label)
-        
+
         # Add both groups to horizontal layout
         controls_below.addWidget(single_frame_group)
         controls_below.addWidget(batch_group)
         controls_below.addStretch()  # Push groups to the left
-        
+
         main.addLayout(controls_below)
-        
+
         # Store results
-        self.result_data_preview = { "OI_emissions_atomic": None, "AlI_1_emissions_atomic": None, "AlI_2_emissions_atomic": None, "combined_al": None }
-        self.result_images_preview = { "OI_emissions_atomic": None, "AlI_1_emissions_atomic": None, "AlI_2_emissions_atomic": None, "combined_al": None }
+        self.hsi_result = None            # FrameResult of the last single-frame computation
+        self.hsi_products = {}            # display key -> image array
+        self.hsi_spectra = []             # [(dataframe, name, colour)] for the spectrum view
+        self.hsi_spectrum_table = None    # extracted spectra saved with the frame
+        self.hsi_results_df = None        # per-fragment geometry + signal table
+        self.hsi_catalogue_used = None
         self.computed_preview = False
         self.last_generation_metadata = None
         self.last_background_electrons = 0.0
-        
+
         # Connect display selectors
         self.display_selector_left.currentIndexChanged.connect(lambda: self.update_display("left"))
         self.display_selector_right.currentIndexChanged.connect(lambda: self.update_display("right"))
-        
+
         self.update_timestep_range()
         self.update_debris_list()
 
-    def calculate_background_contribution(self, W_px, H_px, exposure_time_s, quantum_efficiency, 
-                                        filter_transmission, focal_length_m, pixel_pitch_um, aperture_area_m2):
+    def _make_view(self, title, container_layout):
+        """One display panel: product selector + stacked image view / spectrum plot."""
+        widget = QWidget()
+        widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        lay = QVBoxLayout(widget)
+        lay.setContentsMargins(5, 5, 5, 5)
+        label = QLabel(title)
+        label.setAlignment(Qt.AlignCenter)
+        lay.addWidget(label)
+        selector = QComboBox()
+        selector.addItem("(compute a frame first)", None)
+        selector.setEnabled(False)
+        lay.addWidget(selector)
+        stack = QStackedWidget()
+        imv = pg.ImageView()
+        imv.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        imv.ui.roiBtn.hide()
+        imv.ui.menuBtn.hide()
+        plot = pg.PlotWidget()
+        stack.addWidget(imv)
+        stack.addWidget(plot)
+        lay.addWidget(stack, 1)
+        container_layout.addWidget(widget)
+        return selector, stack, imv, plot
+
+    def _hsi_geometry(self):
+        """Optics/sensor geometry owned by this tab, handed to the HSI configuration."""
+        return {
+            "aperture_diameter_m": self.ap.value(),
+            "focal_length_m": self.fl.value(),
+            "pixel_pitch_um": self.pp.value(),
+            "width_px": self.sensor_width.value(),
+            "height_px": self.sensor_height.value(),
+        }
+
+    def _apply_loaded_geometry(self, geom):
+        """Copy optics/sensor values from a loaded Freya YAML into the tab's fields."""
+        self.ap.setValue(geom["aperture_diameter_m"])
+        self.fl.setValue(geom["focal_length_m"])
+        self.pp.setValue(geom["pixel_pitch_um"])
+        self.sensor_width.setValue(int(geom["width_px"]))
+        self.sensor_height.setValue(int(geom["height_px"]))
+
+    def calculate_background_contribution(self, cfg, exposure_time_s, verbose=True):
         """
-        Calculate uniform background illumination contribution for each pixel
-        Uses simple scaling from radiance to electrons without wavelength conversion
-        
-        Note: Uses average QE and filter transmission from OI and Al values
-        
+        Uniform background per pixel (simplified model kept from the filter-imager version):
+        radiance x pixel solid angle x aperture area x 3e18 photons/W/s, weighted by the
+        band-averaged lens transmission x summed order efficiency (x QE for electrons).
+
         Returns:
-            background_electrons_per_pixel: Number of background electrons per pixel
+            (background_photons_per_pixel, background_electrons_per_pixel)
         """
         if not self.enable_background.isChecked():
-            return 0.0
-        
-        # Background parameters
+            return 0.0, 0.0
+
         background_radiance_W_per_sr = self.background_intensity.value()  # W/sr
-        
         if background_radiance_W_per_sr <= 0:
-            return 0.0
-        
-        # Use average values for background calculation
-        avg_quantum_efficiency = (self.qe_oi.value() + self.qe_al.value()) / 2
-        avg_filter_transmission = (self.ft_oi.value() + self.ft_al.value()) / 2
-        
-        # Calculate pixel solid angle
-        pixel_size_m = pixel_pitch_um * 1e-6  # Convert µm to meters
-        pixel_solid_angle_sr = (pixel_size_m / focal_length_m) ** 2  # steradians
-        
-        # Calculate background power collected per pixel
-        # Power = Radiance × solid_angle × aperture_area × filter_transmission
-        background_power_W = background_radiance_W_per_sr * pixel_solid_angle_sr * aperture_area_m2 * avg_filter_transmission
-        
-        # Simple conversion: assume ~3e18 photons per second per watt (typical visible light)
-        # This avoids wavelength-dependent calculations
-        photons_per_watt_per_sec = 3e18  # Reasonable assumption for visible light
-        
-        background_photons_per_pixel = background_power_W * exposure_time_s * photons_per_watt_per_sec
-        background_electrons_per_pixel = background_photons_per_pixel * avg_quantum_efficiency
-        
-        print(f"Background illumination calculation (simplified):")
-        print(f"  Radiance: {background_radiance_W_per_sr:.2e} W/sr")
-        print(f"  Average QE: {avg_quantum_efficiency:.3f}")
-        print(f"  Average filter transmission: {avg_filter_transmission:.3f}")
-        print(f"  Pixel solid angle: {pixel_solid_angle_sr:.2e} sr")
-        print(f"  Power per pixel: {background_power_W:.2e} W")
-        print(f"  Conversion factor: {photons_per_watt_per_sec:.1e} photons/W/s")
-        print(f"  Background result: {background_electrons_per_pixel:.3f} e⁻/pixel")
-        
-        return background_electrons_per_pixel
+            return 0.0, 0.0
+
+        photons, electrons = simplified_background(cfg, background_radiance_W_per_sr, exposure_time_s)
+        if verbose:
+            print(f"Background illumination calculation (simplified):")
+            print(f"  Radiance: {background_radiance_W_per_sr:.2e} W/sr")
+            print(f"  Band: {cfg.simulation.wavelength_min_nm:.0f}-{cfg.simulation.wavelength_max_nm:.0f} nm, orders {cfg.grating.orders}")
+            print(f"  Background result: {photons:.3f} photons/pixel, {electrons:.3f} e-/pixel")
+        return photons, electrons
+
+    def _merged_data(self):
+        """Debris positions merged with emissions (None if either is missing or they do not match)."""
+        if self.debris_tab.df.empty or self.em_tab.df.empty:
+            return None
+        merged = pd.merge(self.debris_tab.df, self.em_tab.df, on=["Iteration", "Assembly_ID"], how="inner")
+        return None if merged.empty else merged
+
+    def _satellite_and_target_ecef(self, sensor_orbit, target_timestep, tracked_row):
+        """Satellite position and camera look-at point (tracked debris) in ECEF [m]."""
+        # Time synchronization & satellite position (unchanged from the filter-imager version)
+        analysis_time_dt = self.viz_tab.snapshot.dateTime().toPyDateTime()
+        analysis_time_astropy = Time(analysis_time_dt, scale='utc')
+        current_satellite_epoch_offset = (analysis_time_astropy - sensor_orbit.epoch).to(u.s).value
+        effective_propagation_time_s = current_satellite_epoch_offset + target_timestep
+        sat_propagated = sensor_orbit.propagate(effective_propagation_time_s * u.s)
+
+        C_satellite_eci_m = sat_propagated.r.to(u.m).value
+        C_satellite_ecef_m = eci_to_ecef(C_satellite_eci_m, analysis_time_astropy)
+
+        P_camera_look_at_ecef_m = lla_to_ecef_wgs84(float(tracked_row["Latitude"]),
+                                                    float(tracked_row["Longitude"]),
+                                                    float(tracked_row["Altitude"]))  # Altitude in meters
+        return C_satellite_ecef_m, P_camera_look_at_ecef_m
+
+    def _collect_sources(self, timestep_data, C_satellite_ecef_m, P_camera_look_at_ecef_m, cfg, catalogue,
+                         target_timestep, satellite_name):
+        """
+        Project every debris point to its undeviated (zeroth-order) pixel position and build the
+        point sources for the HSI renderer.  Fragments whose zeroth order falls outside the
+        sensor are kept when their dispersed spectrum can still reach it.
+        """
+        W_px, H_px = cfg.sensor.width_px, cfg.sensor.height_px
+        focal_length_mm = cfg.optics.focal_length_m * 1e3
+        pixel_pitch_mm = cfg.sensor.pixel_pitch_um * 1e-3
+        margin_px = (max_dispersion_offset_px(cfg, catalogue.all_wavelengths_nm())
+                     + abs(cfg.simulation.pointing_offset_px) + 10.0)
+
+        sources, rows = [], []
+        stats = {"total": int(len(timestep_data)), "occluded": 0, "behind_camera": 0, "outside_field": 0,
+                 "zeroth_on_sensor": 0, "spectrum_only": 0}
+        for _, debris_row in timestep_data.iterrows():
+            debris_id = int(debris_row["Assembly_ID"])
+            lat_obj = float(debris_row["Latitude"])
+            lon_obj = float(debris_row["Longitude"])
+            alt_obj = float(debris_row["Altitude"])  # meters
+            P_obj_ecef_m = lla_to_ecef_wgs84(lat_obj, lon_obj, alt_obj)
+
+            if not is_visible_wgs84_occlusion(C_satellite_ecef_m, P_obj_ecef_m):
+                stats["occluded"] += 1
+                continue
+            dist_sat_to_obj_m = np.linalg.norm(P_obj_ecef_m - C_satellite_ecef_m)
+            if dist_sat_to_obj_m == 0:
+                continue
+
+            pixel_coords = convert_ecef_to_pixel(P_obj_ecef_m, C_satellite_ecef_m, P_camera_look_at_ecef_m,
+                                                 focal_length_mm, (pixel_pitch_mm, pixel_pitch_mm), (W_px, H_px))
+            if pixel_coords is None:
+                stats["behind_camera"] += 1
+                continue
+            u_px, v_px = pixel_coords
+            if not (-margin_px <= u_px <= W_px + margin_px and -margin_px <= v_px <= H_px + margin_px):
+                stats["outside_field"] += 1
+                continue
+
+            # Wavelength-independent WGS84 cos(elevation) correction, applied to the whole spectrum
+            _, _, elevation_deg, cos_factor = apply_angular_correction(
+                1.0, 1.0, C_satellite_ecef_m, lat_obj, lon_obj, alt_obj)
+
+            src = source_from_row(debris_row, catalogue, debris_id, u_px, v_px, dist_sat_to_obj_m, cos_factor)
+            sources.append(src)
+
+            u_frame, v_frame = apply_pointing_offset(cfg, u_px, v_px)
+            on_sensor = bool(-0.5 <= u_frame < W_px - 0.5 and -0.5 <= v_frame < H_px - 0.5)
+            stats["zeroth_on_sensor" if on_sensor else "spectrum_only"] += 1
+            row = {"Time": target_timestep, "Assembly_ID": debris_id, "Range_km": dist_sat_to_obj_m / 1000.0,
+                   "u0_px": float(u_frame), "v0_px": float(v_frame), "Zeroth_on_sensor": on_sensor,
+                   "Elevation_deg": elevation_deg, "Cos_factor": cos_factor, "Satellite": satellite_name}
+            for column in catalogue.columns():
+                row[f"I_{column}_W_sr"] = src.lines.get(column, 0.0)
+            row["Continuum_T_K"] = src.continuum_T_K if src.has_continuum else np.nan
+            rows.append(row)
+        return sources, rows, stats
+
+    @staticmethod
+    def _add_signal_columns(rows, result):
+        """Append the rendered signal per fragment (rows and result.sources share the same order)."""
+        signal_cols = [c for c in result.sources.columns
+                       if c in ("photons_aperture", "electrons_expected", "electrons_on_sensor")
+                       or c.startswith("electrons_order_")]
+        for row, (_, src_row) in zip(rows, result.sources.iterrows()):
+            for c in signal_cols:
+                row[c] = float(src_row[c])
+        return rows
+
+    def _tracked_spectra(self, result, sources, tracked_id, cfg, catalogue, exposure_time_s):
+        """
+        Extracted spectra along the tracked fragment's trace: full frame, the fragment alone
+        (all orders) and the fragment in the extracted order only.  Comparing them shows the
+        contamination by other fragments and by overlapping orders.
+        """
+        order = int(self.spec_order.value()) or 1
+        half_width = int(self.spec_halfwidth.value())
+        tracked = [s for s in sources if s.source_id == tracked_id]
+        if not tracked:
+            return [], None
+        src = tracked[0]
+        u0, v0 = apply_pointing_offset(cfg, src.u_px, src.v_px)
+        own = render_frame([src], cfg, catalogue, exposure_time_s, keep_feature_layers=False, rgb_preview=False)
+        pure = render_frame([src], cfg, catalogue, exposure_time_s, orders=[order],
+                            keep_feature_layers=False, rgb_preview=False)
+        bg_note = " (incl. background)" if result.meta.get("background_electrons_per_px", 0) > 0 else ""
+        specs = [
+            (extract_trace(result.electrons, cfg, u0, v0, order, half_width), f"Full frame{bg_note}", (230, 230, 230)),
+            (extract_trace(own.electrons, cfg, u0, v0, order, half_width), "Tracked fragment, all orders", (255, 200, 0)),
+            (extract_trace(pure.electrons, cfg, u0, v0, order, half_width), f"Tracked fragment, order {order:+d} only",
+             (0, 200, 255)),
+        ]
+        table = None
+        if not specs[0][0].empty:
+            table = specs[0][0].rename(columns={"signal": "signal_full_frame"}).copy()
+            table["signal_tracked_all_orders"] = specs[1][0]["signal"].values
+            table["signal_tracked_this_order"] = specs[2][0]["signal"].values
+            table.insert(0, "order", order)
+            table.insert(1, "aperture_half_width_px", half_width)
+        return specs, table
 
     def _on_viz_time_changed(self, datetime):
         """Handle time changes from visualization tab"""
@@ -2633,7 +2749,8 @@ class PhotonConversionTab(QWidget):
             print(f"Background illumination: {'ENABLED' if self.enable_background.isChecked() else 'DISABLED'}")
             print(f"Multi-satellite handoff: {'ENABLED' if use_handoff else 'DISABLED'}")
             print(f"Output formats: NumPy={'ENABLED' if self.output_numpy.isChecked() else 'DISABLED'}, FITS={'ENABLED' if self.output_fits.isChecked() else 'DISABLED'}")
-            print(f"Separate OI/Al parameters: QE_OI={self.qe_oi.value():.3f}, QE_Al={self.qe_al.value():.3f}, FT_OI={self.ft_oi.value():.3f}, FT_Al={self.ft_al.value():.3f}")
+            print(f"Freya HSI: {self.hsi_panel.current_config().grating.groove_density_lpmm:.0f} l/mm, "
+                  f"orders {self.hsi_panel.current_config().grating.orders}, config status {self.hsi_panel.current_config().status}")
             
             batch_results = {}
             
@@ -2713,12 +2830,10 @@ class PhotonConversionTab(QWidget):
                     'pixel_pitch_um': self.pp.value(),
                     'sensor_width_px': self.sensor_width.value(),
                     'sensor_height_px': self.sensor_height.value(),
-                    'exposure_time_s': self.te.value(),
-                    'quantum_efficiency_oi': self.qe_oi.value(),
-                    'quantum_efficiency_al': self.qe_al.value(),
-                    'filter_transmission_oi': self.ft_oi.value(),
-                    'filter_transmission_al': self.ft_al.value()
+                    'exposure_time_s': self.te.value()
                 },
+                'freya_hsi_config': self.hsi_panel.current_config().to_dict(),
+                'line_catalogue_file': self.hsi_panel.catalogue.source_file,
                 'background_illumination': {
                     'enabled': self.enable_background.isChecked(),
                     'radiance_W_per_sr': self.background_intensity.value() if self.enable_background.isChecked() else 0,
@@ -2751,7 +2866,9 @@ class PhotonConversionTab(QWidget):
                     if data.get('coverage_stats'):
                         handoff_status += f"\n{target_name} used satellites: {', '.join(data['coverage_stats'].keys())}"
             
-            qe_al_status = f"\nSeparate OI/Al parameters: QE_OI={self.qe_oi.value():.3f}, QE_Al={self.qe_al.value():.3f}, FT_OI={self.ft_oi.value():.3f}, FT_Al={self.ft_al.value():.3f}"
+            hsi_cfg_now = self.hsi_panel.current_config()
+            hsi_status = (f"\nFreya HSI: {hsi_cfg_now.grating.groove_density_lpmm:.0f} l/mm, orders {hsi_cfg_now.grating.orders}, "
+                          f"config status {hsi_cfg_now.status}")
             
             QMessageBox.information(self, "Batch Processing Complete", 
                                    f"Batch tracking completed successfully!\n\n"
@@ -2762,7 +2879,7 @@ class PhotonConversionTab(QWidget):
                                    f"{handoff_status}"
                                    f"{background_status}"
                                    f"{format_status}"
-                                   f"{qe_al_status}\n\n"
+                                   f"{hsi_status}\n\n"
                                    f"Results saved to: {batch_dir}")
             
             print(f"=== BATCH PROCESSING COMPLETED ===")
@@ -2923,640 +3040,204 @@ class PhotonConversionTab(QWidget):
         print(f"\n{target_name} processed: {len(results['frames'])} frames with {satellite_name}")
         return results
 
-    def _generate_single_batch_frame_with_satellite(self, target_timestep, tracked_debris_id, 
+    def _generate_single_batch_frame_with_satellite(self, target_timestep, tracked_debris_id,
                                                   satellite_tuple, merged_data, output_dir, frame_index):
-        """Generate single frame using a specific satellite with separate OI/Al parameters and configurable output formats"""
+        """Generate and save one Freya HSI frame using a specific satellite"""
         satellite_name, sensor_orbit = satellite_tuple
-        
+
         timestep_tolerance = 0.001
         time_mask = np.isclose(merged_data['Time'], target_timestep, atol=timestep_tolerance)
         timestep_data = merged_data[time_mask]
-        
+
         if timestep_data.empty:
             return None
-        
+
         tracked_data = timestep_data[timestep_data['Assembly_ID'] == tracked_debris_id]
         if tracked_data.empty:
             return None
-        
+
         # Ensure output_dir is absolute path
         output_dir = os.path.abspath(output_dir)
-        
-        # Sensor parameters
-        W_px = self.sensor_width.value()
-        H_px = self.sensor_height.value()
-        aperture_diameter_m = self.ap.value()
-        aperture_area_m2 = np.pi * (aperture_diameter_m / 2)**2
-        focal_length_input_m = self.fl.value()
-        focal_length_mm = focal_length_input_m * 1e3
-        pixel_pitch_um = self.pp.value()
-        pixel_pitch_mm = pixel_pitch_um * 1e-3
-        pixel_size_mm_tuple = (pixel_pitch_mm, pixel_pitch_mm)
+
+        cfg = self.hsi_panel.current_config()
+        catalogue = self.hsi_panel.catalogue
         exposure_time_s = self.te.value()
-        
-        # Separate parameters for OI and Al
-        quantum_efficiency_oi = self.qe_oi.value()
-        quantum_efficiency_al = self.qe_al.value()
-        filter_transmission_oi = self.ft_oi.value()
-        filter_transmission_al = self.ft_al.value()
-        
-        fov_half_angle_rad = self.calculate_fov_angle()
-        fov_cos_threshold = np.cos(fov_half_angle_rad)
-        
-        lambda_oi_nm = self.lm_oi.value() * u.nm
-        Eph_oi_J = (h * c / lambda_oi_nm).to(u.J).value
-        lambda_al_nm = self.lm_al.value() * u.nm
-        Eph_al_J = (h * c / lambda_al_nm).to(u.J).value
-        
-        # Time synchronization & satellite position with proper coordinate conversion
-        analysis_time_dt = self.viz_tab.snapshot.dateTime().toPyDateTime()
-        analysis_time_astropy = Time(analysis_time_dt, scale='utc')
-        current_satellite_epoch_offset = (analysis_time_astropy - sensor_orbit.epoch).to(u.s).value
-        effective_propagation_time_s = current_satellite_epoch_offset + target_timestep
-        sat_propagated = sensor_orbit.propagate(effective_propagation_time_s * u.s)
-        
-        # Get satellite position in ECI, convert to ECEF
-        C_satellite_eci_m = sat_propagated.r.to(u.m).value
-        C_satellite_ecef_m = eci_to_ecef(C_satellite_eci_m, analysis_time_astropy)
-        
-        # Camera look-at point (tracked debris) with proper LLA to ECEF conversion
-        tracked_row = tracked_data.iloc[0]
-        lat_tracked = float(tracked_row["Latitude"])
-        lon_tracked = float(tracked_row["Longitude"])
-        alt_tracked = float(tracked_row["Altitude"])  # Already in meters
-        
-        P_camera_look_at_ecef_m = lla_to_ecef_wgs84(lat_tracked, lon_tracked, alt_tracked)
-        
-        # Camera boresight
-        vec_sat_to_look_at = P_camera_look_at_ecef_m - C_satellite_ecef_m
-        dist_sat_to_look_at = np.linalg.norm(vec_sat_to_look_at)
-        if dist_sat_to_look_at == 0:
+
+        C_satellite_ecef_m, P_camera_look_at_ecef_m = self._satellite_and_target_ecef(
+            sensor_orbit, target_timestep, tracked_data.iloc[0])
+        if np.linalg.norm(P_camera_look_at_ecef_m - C_satellite_ecef_m) == 0:
             return None
-        F_camera_boresight_unit_vec = vec_sat_to_look_at / dist_sat_to_look_at
-        
-        # Initialize image arrays
-        img_oi_rgb = np.zeros((H_px, W_px, 3), dtype=np.float64)
-        img_al_rgb = np.zeros((H_px, W_px, 3), dtype=np.float64)
-        
-        # Calculate background contribution per pixel (uses averaged QE and filter transmission)
-        background_electrons = self.calculate_background_contribution(
-            W_px, H_px, exposure_time_s, (quantum_efficiency_oi + quantum_efficiency_al) / 2, 
-            (filter_transmission_oi + filter_transmission_al) / 2, 
-            focal_length_input_m, pixel_pitch_um, aperture_area_m2
-        )
-        
-        # Add uniform background to all pixels if enabled
-        if self.enable_background.isChecked() and background_electrons > 0:
-            background_rgb_value = background_electrons * 0.5  # Scale for visualization
-            
-            img_oi_rgb[:, :, 0] += background_rgb_value  # Red channel
-            img_oi_rgb[:, :, 1] += background_rgb_value  # Green channel
-            img_oi_rgb[:, :, 2] += background_rgb_value  # Blue channel
-            
-            img_al_rgb[:, :, 0] += background_rgb_value  # Red channel
-            img_al_rgb[:, :, 1] += background_rgb_value  # Green channel
-            img_al_rgb[:, :, 2] += background_rgb_value  # Blue channel
-        
-        frame_results_oi = []
-        frame_results_al = []
-        
-        # Assign colors
-        debris_colors = {}
-        unique_ids_in_frame = timestep_data['Assembly_ID'].unique()
-        for i, unique_id_val in enumerate(unique_ids_in_frame):
-            if unique_id_val == tracked_debris_id:
-                debris_colors[unique_id_val] = (1.0, 1.0, 0.0)
-            else:
-                hue = i / len(unique_ids_in_frame) if len(unique_ids_in_frame) > 0 else 0
-                debris_colors[unique_id_val] = colorsys.hsv_to_rgb(hue, 0.9, 1.0)
-        
-        visible_count = 0
-        angular_correction_count = 0
-        
-        # Process all debris at this timestep
-        for _, debris_row in timestep_data.iterrows():
-            current_debris_id = int(debris_row["Assembly_ID"])
-            
-            lat_obj = float(debris_row["Latitude"])
-            lon_obj = float(debris_row["Longitude"])
-            alt_obj = float(debris_row["Altitude"])  # Already in meters
-            
-            # Convert debris LLA to ECEF using WGS84
-            P_obj_ecef_m = lla_to_ecef_wgs84(lat_obj, lon_obj, alt_obj)
-            
-            # Visibility checks using WGS84 occlusion
-            if not is_visible_wgs84_occlusion(C_satellite_ecef_m, P_obj_ecef_m):
-                continue
-            
-            vec_sat_to_obj = P_obj_ecef_m - C_satellite_ecef_m
-            dist_sat_to_obj_m = np.linalg.norm(vec_sat_to_obj)
-            if dist_sat_to_obj_m == 0:
-                continue
-            F_obj_direction_unit_vec = vec_sat_to_obj / dist_sat_to_obj_m
-            
-            dot_product_fov = np.dot(F_camera_boresight_unit_vec, F_obj_direction_unit_vec)
-            if dot_product_fov < fov_cos_threshold:
-                continue
-            
-            # Project to pixel coordinates using fixed function
-            pixel_coords = convert_ecef_to_pixel(P_obj_ecef_m, C_satellite_ecef_m, P_camera_look_at_ecef_m,
-                                            focal_length_mm, pixel_size_mm_tuple, (W_px, H_px))
-            
-            if pixel_coords is None:
-                continue
-            u_px, v_px = pixel_coords
-            if not (0 <= u_px < W_px and 0 <= v_px < H_px):
-                continue
-            
-            visible_count += 1
-            range_km = dist_sat_to_obj_m / 1000.0
-            
-            # Process OI emissions with WGS84 angular correction and separate parameters
-            I_emission_oi = float(debris_row.get("OI_emissions_atomic", 0.0))
-            photons_oi = 0
-            electrons_oi = 0
-            irradiance_oi = 0
-            elevation_angle_oi = 0
-            cos_factor_oi = 0
-            
-            if I_emission_oi > 0 and range_km > 0:
-                irradiance_oi = I_emission_oi / (dist_sat_to_obj_m**2)
-                power_oi = irradiance_oi * aperture_area_m2 * filter_transmission_oi  # Use OI-specific filter
-                photons_oi_raw = (power_oi * exposure_time_s) / Eph_oi_J
-                electrons_oi_raw = photons_oi_raw * quantum_efficiency_oi  # Use OI-specific QE
-                
-                # Apply angular correction using WGS84
-                photons_oi, electrons_oi, elevation_angle_oi, cos_factor_oi = apply_angular_correction(
-                    photons_oi_raw, electrons_oi_raw, C_satellite_ecef_m, lat_obj, lon_obj, alt_obj
-                )
-                
-                if cos_factor_oi > 0:
-                    angular_correction_count += 1
-            
-            # Process Combined Al emissions with WGS84 angular correction and separate parameters
-            I_emission_al = 0.0
-            I_emission_al += float(debris_row.get("AlI_1_emissions_atomic", 0.0))
-            I_emission_al += float(debris_row.get("AlI_2_emissions_atomic", 0.0))
-            photons_al = 0
-            electrons_al = 0
-            irradiance_al = 0
-            elevation_angle_al = 0
-            cos_factor_al = 0
-            
-            if I_emission_al > 0 and range_km > 0:
-                irradiance_al = I_emission_al / (dist_sat_to_obj_m**2)
-                power_al = irradiance_al * aperture_area_m2 * filter_transmission_al  # Use Al-specific filter
-                photons_al_raw = (power_al * exposure_time_s) / Eph_al_J
-                electrons_al_raw = photons_al_raw * quantum_efficiency_al  # Use Al-specific QE
-                
-                # Apply angular correction using WGS84
-                photons_al, electrons_al, elevation_angle_al, cos_factor_al = apply_angular_correction(
-                    photons_al_raw, electrons_al_raw, C_satellite_ecef_m, lat_obj, lon_obj, alt_obj
-                )
-            
-            # Store results with angular correction metadata
-            frame_results_oi.append({
-                "Time": target_timestep, "Assembly_ID": current_debris_id, "Range_km": range_km,
-                "I_Wsr": I_emission_oi, "E_Wm2": irradiance_oi,
-                "Photons": photons_oi, "Electrons": electrons_oi,
-                "u_px": u_px, "v_px": v_px,
-                "Elevation_deg": elevation_angle_oi, "Cos_factor": cos_factor_oi,
-                "Satellite": satellite_name
-            })
-            
-            frame_results_al.append({
-                "Time": target_timestep, "Assembly_ID": current_debris_id, "Range_km": range_km,
-                "I_Wsr": I_emission_al, "E_Wm2": irradiance_al,
-                "Photons": photons_al, "Electrons": electrons_al,
-                "u_px": u_px, "v_px": v_px,
-                "Elevation_deg": elevation_angle_al, "Cos_factor": cos_factor_al,
-                "Satellite": satellite_name
-            })
-            
-            # Add to images
-            u_idx, v_idx = int(round(u_px)), int(round(v_px))
-            if 0 <= u_idx < W_px and 0 <= v_idx < H_px:
-                r_val, g_val, b_val = debris_colors.get(current_debris_id, (0.5, 0.5, 0.5))
-                
-                if electrons_oi > 0:
-                    img_oi_rgb[v_idx, u_idx, 0] += electrons_oi * r_val
-                    img_oi_rgb[v_idx, u_idx, 1] += electrons_oi * g_val
-                    img_oi_rgb[v_idx, u_idx, 2] += electrons_oi * b_val
-                
-                if electrons_al > 0:
-                    img_al_rgb[v_idx, u_idx, 0] += electrons_al * r_val
-                    img_al_rgb[v_idx, u_idx, 1] += electrons_al * g_val
-                    img_al_rgb[v_idx, u_idx, 2] += electrons_al * b_val
-        
-        if visible_count == 0:
+
+        sources, rows, stats = self._collect_sources(timestep_data, C_satellite_ecef_m, P_camera_look_at_ecef_m,
+                                                     cfg, catalogue, target_timestep, satellite_name)
+        if not sources:
             return None
-        
-        # Save files based on selected formats with absolute paths
-        frame_basename = f"frame_{frame_index:03d}_t{target_timestep:.1f}_ID{tracked_debris_id}_{satellite_name}"
-        
-        # Save OI results
-        oi_basename = f"{frame_basename}_OI"
-        self._save_frame_data(output_dir, oi_basename, img_oi_rgb, frame_results_oi)
-        
-        # Save Combined Al results
-        al_basename = f"{frame_basename}_AlI_combined"
-        self._save_frame_data(output_dir, al_basename, img_al_rgb, frame_results_al)
-        
+
+        background_photons, background_electrons = self.calculate_background_contribution(
+            cfg, exposure_time_s, verbose=False)
+        result = render_frame(sources, cfg, catalogue, exposure_time_s, keep_feature_layers=False, rgb_preview=False,
+                              background_photons_per_px=background_photons,
+                              background_electrons_per_px=background_electrons)
+        rows = self._add_signal_columns(rows, result)
+        _, spectrum_table = self._tracked_spectra(result, sources, tracked_debris_id, cfg, catalogue, exposure_time_s)
+
+        frame_basename = (f"frame_{frame_index:03d}_t{target_timestep:.1f}_ID{tracked_debris_id}_"
+                          f"{_safe_filename(satellite_name)}")
+        frame_meta = {
+            "satellite_name": satellite_name,
+            "tracked_debris_id": tracked_debris_id,
+            "target_timestep": target_timestep,
+            "frame_index": frame_index,
+            "positions": {"satellite_ecef_m": C_satellite_ecef_m.tolist(),
+                          "camera_look_at_ecef_m": P_camera_look_at_ecef_m.tolist()},
+            "background_electrons_per_pixel": background_electrons,
+            "stats": stats,
+        }
+        save_frame_products(result, output_dir, frame_basename, metadata=frame_meta,
+                            save_npy=self.output_numpy.isChecked(), save_fits=self.output_fits.isChecked(),
+                            spectrum=spectrum_table, fits_extra=self._fits_extra(frame_meta))
+        pd.DataFrame(rows).to_csv(os.path.join(output_dir, f"{frame_basename}{HSI_TAG}_results.csv"), index=False)
+
         return {
             'timestep': target_timestep,
             'tracked_debris_id': tracked_debris_id,
-            'visible_count': visible_count,
-            'visible_debris_data': frame_results_oi,
+            'visible_count': stats['zeroth_on_sensor'],
+            'spectrum_only_count': stats['spectrum_only'],
+            'visible_debris_data': rows,
             'frame_index': frame_index,
             'satellite_position_ecef_m': C_satellite_ecef_m.tolist(),
             'camera_look_at_ecef_m': P_camera_look_at_ecef_m.tolist(),
-            'angular_correction_count': angular_correction_count,
-            'background_electrons_per_pixel': background_electrons if self.enable_background.isChecked() else 0,
+            'total_electrons': float(result.electrons.sum()),
+            'background_electrons_per_pixel': background_electrons,
             'satellite_used': satellite_name
         }
 
-    def _save_frame_data(self, output_dir, basename, image_array, results_data):
-        """Save frame data in selected formats (NumPy and/or FITS) with absolute paths and ASCII-safe headers"""
-        # Ensure output_dir is absolute path
-        output_dir = os.path.abspath(output_dir)
-        
-        # Always save CSV results
-        csv_path = os.path.join(output_dir, f"{basename}_results.csv")
-        csv_path = os.path.abspath(csv_path)  # Ensure absolute path
-        print(f"Saving CSV to: {csv_path}")
-        pd.DataFrame(results_data).to_csv(csv_path, index=False)
-        
-        # Save NumPy array if enabled
-        if self.output_numpy.isChecked():
-            npy_path = os.path.join(output_dir, f"{basename}.npy")
-            npy_path = os.path.abspath(npy_path)  # Ensure absolute path
-            print(f"Saving NumPy to: {npy_path}")
-            np.save(npy_path, image_array)
-        
-        # Save FITS file if enabled
-        if self.output_fits.isChecked():
-            fits_path = os.path.join(output_dir, f"{basename}.fits")
-            fits_path = os.path.abspath(fits_path)  # Ensure absolute path
-            print(f"Saving FITS to: {fits_path}")
-            try:
-                from astropy.io import fits
-                
-                # Create FITS header with metadata (ASCII-safe comments)
-                header = fits.Header()
-                header['CREATED'] = (Time.now().iso, 'File creation timestamp (UTC)')
-                header['SOFTWARE'] = ('ESA Viewer - Photon Conversion', 'Analysis software')
-                header['UNITS'] = ('electrons', 'Image pixel units')
-                header['COMMENT'] = 'Photon conversion simulation results'
-                
-                # Add sensor parameters to header with ASCII-safe comments
-                header['APERTURE'] = (self.ap.value(), 'Aperture diameter [m]')
-                header['FOCALLEN'] = (self.fl.value(), 'Focal length [m]')
-                header['PIXPITCH'] = (self.pp.value(), 'Pixel pitch [microns]')  # Changed from [μm]
-                header['EXPOSURE'] = (self.te.value(), 'Exposure time [s]')
-                header['SENSW'] = (self.sensor_width.value(), 'Sensor width [px]')
-                header['SENSH'] = (self.sensor_height.value(), 'Sensor height [px]')
-                
-                # Add emission-specific parameters
-                if 'OI' in basename:
-                    header['EMISSION'] = ('OI_atomic', 'Emission type')
-                    header['WAVELEN'] = (self.lm_oi.value(), 'Wavelength [nm]')
-                    header['QE'] = (self.qe_oi.value(), 'Quantum efficiency')
-                    header['FILTERTX'] = (self.ft_oi.value(), 'Filter transmission')
-                else:
-                    header['EMISSION'] = ('AlI_combined', 'Emission type')
-                    header['WAVELEN'] = (self.lm_al.value(), 'Average wavelength [nm]')
-                    header['QE'] = (self.qe_al.value(), 'Quantum efficiency')
-                    header['FILTERTX'] = (self.ft_al.value(), 'Filter transmission')
-                
-                # Add background info
-                header['BKGD_EN'] = (self.enable_background.isChecked(), 'Background illumination enabled')
-                if self.enable_background.isChecked():
-                    header['BKGD_RAD'] = (self.background_intensity.value(), 'Background radiance [W/sr]')
-                
-                # Create HDU and save
-                hdu = fits.PrimaryHDU(image_array, header=header)
-                hdul = fits.HDUList([hdu])
-                hdul.writeto(fits_path, overwrite=True)
-                hdul.close()
-                
-                print(f"Successfully saved FITS file: {fits_path}")
-                
-            except ImportError:
-                print(f"Warning: astropy not available for FITS output. Skipping {basename}.fits")
-            except Exception as e:
-                print(f"Error saving FITS file {basename}.fits: {e}")
-
-    def generate_single_frame_dual(self):
-        """Generate single frame with proper coordinate transformations, background illumination, and separate OI/Al parameters"""
+    def generate_single_frame(self):
+        """Compute one dispersed Freya HSI frame for the selected satellite, tracked debris and timestep"""
         try:
             self.generate_single_frame_btn.setEnabled(False)
             self.generate_single_frame_btn.setText("Computing...")
             QApplication.processEvents()
-            
+
             tracked_debris_id_val = self.tracked_debris.currentData()
             if tracked_debris_id_val is None or tracked_debris_id_val < 0:
                 QMessageBox.warning(self, "No Tracked Debris", "Please select a debris object to track and center.")
                 return
-            
+
             target_timestep = self.single_frame_timestep.value()
-            
+
             sats = self.sat_tab.get_satellites()
-            if not sats: 
+            if not sats:
                 QMessageBox.warning(self, "No Satellites", "No satellites defined.")
                 return
-            
+
             sat_idx = self.sat_selector.currentData()
-            if sat_idx is None or not (0 <= sat_idx < len(sats)): 
+            if sat_idx is None or not (0 <= sat_idx < len(sats)):
                 sat_idx = 0
             satellite_name, sensor_orbit = sats[sat_idx]
-            
+
             if self.debris_tab.df.empty or self.em_tab.df.empty:
                 QMessageBox.warning(self, "Missing Data", "Please load debris and emissions data first.")
                 return
-            
-            # Check for required emission columns
-            required_oi = "OI_emissions_atomic" in self.em_tab.df.columns
-            required_al = "AlI_1_emissions_atomic" in self.em_tab.df.columns or "AlI_2_emissions_atomic" in self.em_tab.df.columns
-            
-            if not required_oi:
-                QMessageBox.warning(self, "Missing OI Data", "OI_emissions_atomic column not found in emissions data.")
+
+            try:
+                cfg = self.hsi_panel.current_config()
+            except Exception as e_cfg:
+                QMessageBox.warning(self, "HSI Configuration", f"Invalid Freya HSI settings:\n{e_cfg}")
                 return
-            if not required_al:
-                QMessageBox.warning(self, "Missing Al Data", "Neither AlI_1_emissions_atomic nor AlI_2_emissions_atomic found in emissions data.")
+            catalogue = self.hsi_panel.catalogue
+
+            known_cols, unknown_cols = catalogue.classify_columns(self.em_tab.df.columns)
+            if not known_cols and not catalogue.continuum_columns_present(self.em_tab.df.columns):
+                QMessageBox.warning(self, "No Usable Emission Columns",
+                                    "None of the emission columns match the line catalogue.\n\n"
+                                    f"Catalogue columns: {', '.join(catalogue.columns())}\n"
+                                    f"Columns in the data: {', '.join(map(str, self.em_tab.df.columns))}")
                 return
 
-            merged = pd.merge(self.debris_tab.df, self.em_tab.df, on=["Iteration", "Assembly_ID"], how="inner")
-            if merged.empty: 
+            merged = self._merged_data()
+            if merged is None:
                 QMessageBox.warning(self, "Merge Error", "No matching data between debris and emissions.")
                 return
 
             timestep_tolerance = 0.001
             time_mask = np.isclose(merged['Time'], target_timestep, atol=timestep_tolerance)
             timestep_data = merged[time_mask]
-            
+
             if timestep_data.empty:
                 available_times = sorted(merged['Time'].unique())[:5]
                 QMessageBox.warning(self, "No Data at Timestep", f"No data at timestep {target_timestep}.\nAvailable starts: {available_times}...")
                 return
-            
+
             tracked_data = timestep_data[timestep_data['Assembly_ID'] == tracked_debris_id_val]
             if tracked_data.empty:
                 debris_at_ts = timestep_data['Assembly_ID'].unique()
                 QMessageBox.warning(self, "Tracked Debris Not Found", f"Debris ID {tracked_debris_id_val} not at t={target_timestep}.\nAvailable IDs: {debris_at_ts}")
                 return
 
-            # Sensor and Camera Parameters
-            W_px = self.sensor_width.value()
-            H_px = self.sensor_height.value()
-            aperture_diameter_m = self.ap.value()
-            aperture_area_m2 = np.pi * (aperture_diameter_m / 2)**2
-            focal_length_input_m = self.fl.value() 
-            focal_length_mm = focal_length_input_m * 1e3
-            pixel_pitch_um = self.pp.value()
-            pixel_pitch_mm = pixel_pitch_um * 1e-3
-            pixel_size_mm_tuple = (pixel_pitch_mm, pixel_pitch_mm)
             exposure_time_s = self.te.value()
-            
-            # Separate parameters for OI and Al
-            quantum_efficiency_oi = self.qe_oi.value()
-            quantum_efficiency_al = self.qe_al.value()
-            filter_transmission_oi = self.ft_oi.value()
-            filter_transmission_al = self.ft_al.value()
-            
             fov_half_angle_rad = self.calculate_fov_angle()
-            fov_cos_threshold = np.cos(fov_half_angle_rad)
-            
-            lambda_oi_nm = self.lm_oi.value() * u.nm
-            Eph_oi_J = (h * c / lambda_oi_nm).to(u.J).value
-            lambda_al_nm = self.lm_al.value() * u.nm
-            Eph_al_J = (h * c / lambda_al_nm).to(u.J).value
-            
-            # Time Synchronization & Satellite Position
-            analysis_time_dt = self.viz_tab.snapshot.dateTime().toPyDateTime() 
-            analysis_time_astropy = Time(analysis_time_dt, scale='utc')
-            
-            current_satellite_epoch_offset = (analysis_time_astropy - sensor_orbit.epoch).to(u.s).value
-            effective_propagation_time_s = current_satellite_epoch_offset + target_timestep
-            sat_propagated = sensor_orbit.propagate(effective_propagation_time_s * u.s)
-            
-            # Get satellite position in ECI, convert to ECEF
-            C_satellite_eci_m = sat_propagated.r.to(u.m).value
-            C_satellite_ecef_m = eci_to_ecef(C_satellite_eci_m, analysis_time_astropy)
 
-            # Camera Look-at Point (Tracked Debris) with proper LLA to ECEF conversion
-            tracked_row = tracked_data.iloc[0]
-            lat_tracked = float(tracked_row["Latitude"])
-            lon_tracked = float(tracked_row["Longitude"])
-            alt_tracked = float(tracked_row["Altitude"])  # Already in meters
-            
-            P_camera_look_at_ecef_m = lla_to_ecef_wgs84(lat_tracked, lon_tracked, alt_tracked)
-
-            # Camera Boresight (Forward Vector)
-            vec_sat_to_look_at = P_camera_look_at_ecef_m - C_satellite_ecef_m
-            dist_sat_to_look_at = np.linalg.norm(vec_sat_to_look_at)
-            if dist_sat_to_look_at == 0: 
+            C_satellite_ecef_m, P_camera_look_at_ecef_m = self._satellite_and_target_ecef(
+                sensor_orbit, target_timestep, tracked_data.iloc[0])
+            dist_sat_to_look_at = np.linalg.norm(P_camera_look_at_ecef_m - C_satellite_ecef_m)
+            if dist_sat_to_look_at == 0:
                 QMessageBox.warning(self, "Error", "Satellite is at the tracked debris position.")
                 return
-            F_camera_boresight_unit_vec = vec_sat_to_look_at / dist_sat_to_look_at
 
-            print(f"\n--- Generating Dual Frame (OI + Combined Al) with Separate Parameters ---")
+            disp = dispersion_summary(cfg, 1, 550.0)
+            print(f"\n--- Generating Freya HSI frame ---")
             print(f"  Satellite: {satellite_name} at {C_satellite_ecef_m/1000} km ECEF")
             print(f"  Camera Look-at (Tracked Debris ID {tracked_debris_id_val}): {P_camera_look_at_ecef_m/1000} km ECEF")
             print(f"  Distance to Look-at Point: {dist_sat_to_look_at/1000:.1f} km")
             print(f"  Debris Timestep: {target_timestep}s")
-            print(f"  Sensor: {W_px}x{H_px}px, FOV ~ {2*np.degrees(fov_half_angle_rad):.2f}° (diag)")
-            print(f"  Background illumination: {'ENABLED' if self.enable_background.isChecked() else 'DISABLED'}")
-            print(f"  Output formats: NumPy={'ENABLED' if self.output_numpy.isChecked() else 'DISABLED'}, FITS={'ENABLED' if self.output_fits.isChecked() else 'DISABLED'}")
-            print(f"  OI Parameters: QE={quantum_efficiency_oi:.3f}, Filter={filter_transmission_oi:.3f}")
-            print(f"  Al Parameters: QE={quantum_efficiency_al:.3f}, Filter={filter_transmission_al:.3f}")
+            print(f"  Sensor: {cfg.sensor.width_px}x{cfg.sensor.height_px}px, FOV ~ {2*np.degrees(fov_half_angle_rad):.2f}° (diag)")
+            print(f"  Grating: {cfg.grating.groove_density_lpmm:.0f} l/mm, {cfg.grating.placement}, orders {cfg.grating.orders}, "
+                  f"dispersion angle {cfg.grating.dispersion_angle_deg:.1f}°")
+            print(f"  Order +1 at 550 nm: {disp.get('nm_per_px', float('nan')):.3f} nm/px, {disp.get('offset_px', float('nan')):.0f} px from zeroth order")
+            print(f"  Config status: {cfg.status}")
 
-            # Initialize image arrays
-            img_oi_rgb = np.zeros((H_px, W_px, 3), dtype=np.float64)
-            img_al_rgb = np.zeros((H_px, W_px, 3), dtype=np.float64)
-            
-            # Calculate background contribution per pixel (uses averaged parameters)
-            background_electrons = self.calculate_background_contribution(
-                W_px, H_px, exposure_time_s, (quantum_efficiency_oi + quantum_efficiency_al) / 2, 
-                (filter_transmission_oi + filter_transmission_al) / 2, 
-                focal_length_input_m, pixel_pitch_um, aperture_area_m2
-            )
-            self.last_background_electrons = background_electrons
-            
-            # Add uniform background to all pixels if enabled
-            if self.enable_background.isChecked() and background_electrons > 0:
-                print(f"Adding uniform background: {background_electrons:.3f} e⁻/pixel")
-                
-                # Add background as white/gray (equal RGB values)
-                background_rgb_value = background_electrons * 0.5  # Scale for visualization
-                
-                img_oi_rgb[:, :, 0] += background_rgb_value  # Red channel
-                img_oi_rgb[:, :, 1] += background_rgb_value  # Green channel  
-                img_oi_rgb[:, :, 2] += background_rgb_value  # Blue channel
-                
-                img_al_rgb[:, :, 0] += background_rgb_value  # Red channel
-                img_al_rgb[:, :, 1] += background_rgb_value  # Green channel
-                img_al_rgb[:, :, 2] += background_rgb_value  # Blue channel
-            
-            frame_results_oi = []
-            frame_results_al = []
-            
-            debris_colors = {}
-            unique_ids_in_frame = timestep_data['Assembly_ID'].unique()
-            for i, unique_id_val in enumerate(unique_ids_in_frame):
-                if unique_id_val == tracked_debris_id_val: 
-                    debris_colors[unique_id_val] = (1.0, 1.0, 0.0)
-                else: 
-                    hue = i / len(unique_ids_in_frame) if len(unique_ids_in_frame) > 0 else 0
-                    debris_colors[unique_id_val] = colorsys.hsv_to_rgb(hue, 0.9, 1.0)
-
-            visible_count = 0
-            not_in_fov_count = 0
-            behind_cam_count = 0
-            occluded_count = 0
-
-            for _, debris_row in timestep_data.iterrows():
-                current_debris_id = int(debris_row["Assembly_ID"])
-                
-                lat_obj = float(debris_row["Latitude"])
-                lon_obj = float(debris_row["Longitude"])
-                alt_obj = float(debris_row["Altitude"])  # Already in meters
-                
-                # Convert debris LLA to ECEF using WGS84
-                P_obj_ecef_m = lla_to_ecef_wgs84(lat_obj, lon_obj, alt_obj)
-
-                # Visibility check using WGS84 occlusion
-                if not is_visible_wgs84_occlusion(C_satellite_ecef_m, P_obj_ecef_m):
-                    occluded_count += 1
-                    continue
-
-                vec_sat_to_obj = P_obj_ecef_m - C_satellite_ecef_m
-                dist_sat_to_obj_m = np.linalg.norm(vec_sat_to_obj)
-                if dist_sat_to_obj_m == 0: 
-                    continue
-                F_obj_direction_unit_vec = vec_sat_to_obj / dist_sat_to_obj_m
-                
-                dot_product_fov = np.dot(F_camera_boresight_unit_vec, F_obj_direction_unit_vec)
-                if dot_product_fov < fov_cos_threshold:
-                    not_in_fov_count += 1
-                    continue
-                
-                # Project using coordinate transformation
-                pixel_coords = convert_ecef_to_pixel(P_obj_ecef_m, C_satellite_ecef_m, P_camera_look_at_ecef_m, 
-                                                    focal_length_mm, pixel_size_mm_tuple, (W_px, H_px))
-                
-                if pixel_coords is None: 
-                    behind_cam_count += 1
-                    continue
-                u_px, v_px = pixel_coords
-                if not (0 <= u_px < W_px and 0 <= v_px < H_px): 
-                    not_in_fov_count += 1
-                    continue
-
-                visible_count += 1
-                range_km = dist_sat_to_obj_m / 1000.0
-                
-                # Process OI emissions with WGS84 angular correction and separate parameters
-                I_emission_oi = float(debris_row.get("OI_emissions_atomic", 0.0))
-                photons_oi = 0
-                electrons_oi = 0
-                irradiance_oi = 0
-                elevation_angle_oi = 0
-                cos_factor_oi = 0
-                if I_emission_oi > 0 and range_km > 0:
-                    irradiance_oi = I_emission_oi / (dist_sat_to_obj_m**2)
-                    power_oi = irradiance_oi * aperture_area_m2 * filter_transmission_oi  # Use OI-specific filter
-                    photons_oi_raw = (power_oi * exposure_time_s) / Eph_oi_J
-                    electrons_oi_raw = photons_oi_raw * quantum_efficiency_oi  # Use OI-specific QE
-                    
-                    # Apply WGS84 angular correction
-                    photons_oi, electrons_oi, elevation_angle_oi, cos_factor_oi = apply_angular_correction(
-                        photons_oi_raw, electrons_oi_raw, C_satellite_ecef_m, lat_obj, lon_obj, alt_obj
-                    )
-
-                # Process Combined Al emissions with WGS84 angular correction and separate parameters
-                I_emission_al = 0.0
-                I_emission_al += float(debris_row.get("AlI_1_emissions_atomic", 0.0))
-                I_emission_al += float(debris_row.get("AlI_2_emissions_atomic", 0.0))
-                photons_al = 0
-                electrons_al = 0
-                irradiance_al = 0
-                elevation_angle_al = 0
-                cos_factor_al = 0
-                if I_emission_al > 0 and range_km > 0:
-                    irradiance_al = I_emission_al / (dist_sat_to_obj_m**2)
-                    power_al = irradiance_al * aperture_area_m2 * filter_transmission_al  # Use Al-specific filter
-                    photons_al_raw = (power_al * exposure_time_s) / Eph_al_J
-                    electrons_al_raw = photons_al_raw * quantum_efficiency_al  # Use Al-specific QE
-                    
-                    # Apply WGS84 angular correction
-                    photons_al, electrons_al, elevation_angle_al, cos_factor_al = apply_angular_correction(
-                        photons_al_raw, electrons_al_raw, C_satellite_ecef_m, lat_obj, lon_obj, alt_obj
-                    )
-                
-                # Store results for both emissions
-                frame_results_oi.append({
-                    "Time": target_timestep, "Assembly_ID": current_debris_id, "Range_km": range_km,
-                    "I_Wsr": I_emission_oi, "E_Wm2": irradiance_oi,
-                    "Photons": photons_oi, "Electrons": electrons_oi,
-                    "u_px": u_px, "v_px": v_px
-                })
-                
-                frame_results_al.append({
-                    "Time": target_timestep, "Assembly_ID": current_debris_id, "Range_km": range_km,
-                    "I_Wsr": I_emission_al, "E_Wm2": irradiance_al,
-                    "Photons": photons_al, "Electrons": electrons_al,
-                    "u_px": u_px, "v_px": v_px
-                })
-                
-                # Add to images
-                u_idx, v_idx = int(round(u_px)), int(round(v_px))
-                if 0 <= u_idx < W_px and 0 <= v_idx < H_px:
-                    r_val, g_val, b_val = debris_colors.get(current_debris_id, (0.5,0.5,0.5))
-                    
-                    if electrons_oi > 0:
-                        img_oi_rgb[v_idx, u_idx, 0] += electrons_oi * r_val
-                        img_oi_rgb[v_idx, u_idx, 1] += electrons_oi * g_val
-                        img_oi_rgb[v_idx, u_idx, 2] += electrons_oi * b_val
-                    
-                    if electrons_al > 0:
-                        img_al_rgb[v_idx, u_idx, 0] += electrons_al * r_val
-                        img_al_rgb[v_idx, u_idx, 1] += electrons_al * g_val
-                        img_al_rgb[v_idx, u_idx, 2] += electrons_al * b_val
-                
-                if current_debris_id == tracked_debris_id_val:
-                    background_info = f", Background: {background_electrons:.3f} e⁻/pixel" if self.enable_background.isChecked() else ""
-                    print(f"  Tracked Debris ID {current_debris_id} details in frame:")
-                    print(f"    Pixel: ({u_px:.1f}, {v_px:.1f}), Range: {range_km:.1f} km")
-                    print(f"    OI Electrons: {electrons_oi:.1f}, Al Electrons: {electrons_al:.1f}{background_info}")
-
-            print(f"  Frame Summary: Visible Debris Points: {visible_count}, Occluded: {occluded_count}, Not in FOV/Sensor: {not_in_fov_count}, Behind Camera: {behind_cam_count}")
-            
-            if not frame_results_oi and not frame_results_al:
+            sources, rows, stats = self._collect_sources(timestep_data, C_satellite_ecef_m, P_camera_look_at_ecef_m,
+                                                         cfg, catalogue, target_timestep, satellite_name)
+            print(f"  Fragments: {stats['zeroth_on_sensor']} with zeroth order on sensor, {stats['spectrum_only']} spectrum-only, "
+                  f"{stats['occluded']} occluded, {stats['outside_field']} outside field, {stats['behind_camera']} behind camera")
+            if not sources:
                 QMessageBox.warning(self, "No Visible Debris", "No debris was visible in the frame under current parameters.")
                 return
 
-            df_oi = pd.DataFrame(frame_results_oi).sort_values(by=['Assembly_ID', 'Time'])
-            df_al = pd.DataFrame(frame_results_al).sort_values(by=['Assembly_ID', 'Time'])
-            
-            background_status = ""
-            if self.enable_background.isChecked():
-                background_status = f" + {background_electrons:.3f} e⁻/pixel background"
-            
-            format_status = f"Output formats: NumPy={'ENABLED' if self.output_numpy.isChecked() else 'DISABLED'}, FITS={'ENABLED' if self.output_fits.isChecked() else 'DISABLED'}"
-            
-            print(f"  Computation complete! Results ready for display and saving.")
-            print(f"    OI results: {len(df_oi)} debris points{background_status}")
-            print(f"    Combined Al results: {len(df_al)} debris points{background_status}")
-            print(f"    {format_status}")
+            background_photons, background_electrons = self.calculate_background_contribution(cfg, exposure_time_s)
+            self.last_background_electrons = background_electrons
 
-            # Store and display results
-            self.result_images_preview["OI_emissions_atomic"] = img_oi_rgb.copy()
-            self.result_data_preview["OI_emissions_atomic"] = df_oi.copy()
-            self.result_images_preview["combined_al"] = img_al_rgb.copy()
-            self.result_data_preview["combined_al"] = df_al.copy()
+            result = render_frame(sources, cfg, catalogue, exposure_time_s, keep_feature_layers=True, rgb_preview=True,
+                                  background_photons_per_px=background_photons,
+                                  background_electrons_per_px=background_electrons)
+            zeroth = render_frame(sources, cfg, catalogue, exposure_time_s, orders=[0], keep_feature_layers=False,
+                                  rgb_preview=False, background_photons_per_px=background_photons,
+                                  background_electrons_per_px=background_electrons)
+            for w in result.warnings:
+                print(f"  WARNING: {w}")
+
+            rows = self._add_signal_columns(rows, result)
+            self.hsi_results_df = pd.DataFrame(rows).sort_values(by=['Assembly_ID', 'Time'])
+            self.hsi_spectra, self.hsi_spectrum_table = self._tracked_spectra(
+                result, sources, tracked_debris_id_val, cfg, catalogue, exposure_time_s)
+
+            # Display products
+            self.hsi_result = result
+            self.hsi_catalogue_used = catalogue
+            self.hsi_products = {
+                "electrons": result.electrons,
+                "photons": result.photons,
+                "rgb": result.rgb_preview,
+                "order0": zeroth.electrons,
+            }
+            for feature, layer in result.layers_by_feature.items():
+                self.hsi_products[f"feature:{feature}"] = layer
             self.computed_preview = True
-            
-            # Store metadata with separate parameters
+
+            tracked_row = self.hsi_results_df[self.hsi_results_df['Assembly_ID'] == tracked_debris_id_val]
+            tracked_e = float(tracked_row['electrons_on_sensor'].iloc[0]) if not tracked_row.empty else 0.0
+
             self.last_generation_metadata = {
                 "satellite_name": satellite_name,
                 "tracked_debris_id": tracked_debris_id_val,
@@ -3566,79 +3247,86 @@ class PhotonConversionTab(QWidget):
                     "camera_look_at_ecef_m": P_camera_look_at_ecef_m.tolist()
                 },
                 "sensor_params": {
-                    "aperture_diameter_m": aperture_diameter_m,
-                    "focal_length_input_m": focal_length_input_m,
-                    "pixel_pitch_um": pixel_pitch_um,
-                    "W_px": W_px,
-                    "H_px": H_px,
+                    "aperture_diameter_m": cfg.optics.aperture_diameter_m,
+                    "focal_length_input_m": cfg.optics.focal_length_m,
+                    "pixel_pitch_um": cfg.sensor.pixel_pitch_um,
+                    "W_px": cfg.sensor.width_px,
+                    "H_px": cfg.sensor.height_px,
                     "exposure_time_s": exposure_time_s,
-                    "quantum_efficiency_oi": quantum_efficiency_oi,
-                    "quantum_efficiency_al": quantum_efficiency_al,
-                    "filter_transmission_oi": filter_transmission_oi,
-                    "filter_transmission_al": filter_transmission_al,
                     "fov_diag_deg": 2*np.degrees(fov_half_angle_rad)
-                },
-                "wavelengths": {
-                    "oi_nm": lambda_oi_nm.value,
-                    "al_nm": lambda_al_nm.value
                 },
                 "background_illumination": {
                     "enabled": self.enable_background.isChecked(),
                     "radiance_W_per_sr": self.background_intensity.value() if self.enable_background.isChecked() else 0,
-                    "conversion_method": "Simple scaling (3e18 photons/W/s assumption)",
+                    "conversion_method": "Simple scaling (3e18 photons/W/s) x band-averaged T x efficiency x QE",
+                    "photons_per_pixel": background_photons,
                     "electrons_per_pixel": background_electrons
                 },
                 "output_formats": {
                     "numpy_enabled": self.output_numpy.isChecked(),
                     "fits_enabled": self.output_fits.isChecked()
                 },
-                "stats": {
-                    "timestep_data_total": len(timestep_data),
-                    "visible_count": visible_count
-                }
+                "emission_columns": {"used": known_cols, "ignored_not_in_catalogue": unknown_cols},
+                "line_catalogue_file": catalogue.source_file,
+                "spectrum_extraction": {"order": int(self.spec_order.value()),
+                                        "aperture_half_width_px": int(self.spec_halfwidth.value())},
+                "stats": dict(stats, timestep_data_total=len(timestep_data),
+                              visible_count=stats["zeroth_on_sensor"]),
+                "warnings": result.warnings,
             }
-            
-            background_msg = ""
-            if self.enable_background.isChecked():
-                background_msg = f"\nBackground: {background_electrons:.3f} e⁻/pixel"
-            
-            param_msg = f"\nSeparate parameters: OI QE={quantum_efficiency_oi:.3f}/Filter={filter_transmission_oi:.3f}, Al QE={quantum_efficiency_al:.3f}/Filter={filter_transmission_al:.3f}"
-            
-            format_msg = f"\nOutput formats: NumPy={'ENABLED' if self.output_numpy.isChecked() else 'DISABLED'}, FITS={'ENABLED' if self.output_fits.isChecked() else 'DISABLED'}"
-            
-            QMessageBox.information(self, "Computation Complete", 
-                                f"Dual frame computation successful!\n\n"
-                                f"Results computed for OI and Combined Al emissions.\n"
-                                f"Visible debris: {visible_count} points{background_msg}{param_msg}{format_msg}\n"
-                                f"Use the display selectors to view different emissions.\n"
-                                f"Use the Save buttons when ready to export files.")
-            
-            # Enable display selectors and save buttons
-            self.display_selector_left.setEnabled(True)
-            self.display_selector_right.setEnabled(True)
-            self.save_left_btn.setEnabled(True)
-            self.save_right_btn.setEnabled(True)
-            self.save_both_btn.setEnabled(True)
 
-            # Set displays: OI on left, Combined Al on right
-            left_index = self.display_selector_left.findData("OI_emissions_atomic")
-            right_index = self.display_selector_right.findData("combined_al")
-            
-            if left_index >= 0:
-                self.display_selector_left.setCurrentIndex(left_index)
-                self.update_display("left")
-            if right_index >= 0:
-                self.display_selector_right.setCurrentIndex(right_index)
-                self.update_display("right")
+            self._populate_selectors(result)
+            self.save_frame_btn.setEnabled(True)
+
+            placeholder_msg = ("\n\n⚠ Freya parameters are PLACEHOLDERS (config status: "
+                               f"{cfg.status}).") if cfg.is_placeholder else ""
+            warnings_all = list(result.warnings)
+            if unknown_cols:
+                warnings_all.append("Emission columns not in the line catalogue (ignored): " + ", ".join(unknown_cols))
+            warn_msg = ("\n\nWarnings:\n- " + "\n- ".join(warnings_all)) if warnings_all else ""
+            bg_msg = f"\nBackground: {background_electrons:.3f} e⁻/pixel" if self.enable_background.isChecked() else ""
+            QMessageBox.information(self, "Computation Complete",
+                                    f"Freya HSI frame computed.\n\n"
+                                    f"Fragments with zeroth order on sensor: {stats['zeroth_on_sensor']}\n"
+                                    f"Fragments with only their spectrum on sensor: {stats['spectrum_only']}\n"
+                                    f"Total signal: {result.electrons.sum():.3e} e⁻ (peak pixel {result.electrons.max():.3e} e⁻)\n"
+                                    f"Tracked fragment ID {tracked_debris_id_val}: {tracked_e:.3e} e⁻ on sensor\n"
+                                    f"Order +1 at 550 nm: {disp.get('nm_per_px', float('nan')):.2f} nm/px"
+                                    f"{bg_msg}{warn_msg}{placeholder_msg}\n\n"
+                                    f"Use the view selectors to inspect orders, lines and the extracted spectrum.\n"
+                                    f"Use 'Save HSI Frame…' to export.")
 
         except Exception as e_main:
             import traceback
             error_msg = traceback.format_exc()
-            print(f"Error in generate_single_frame_dual: {error_msg}")
+            print(f"Error in generate_single_frame: {error_msg}")
             QMessageBox.critical(self, "Frame Generation Error", f"An error occurred: {str(e_main)}")
         finally:
             self.generate_single_frame_btn.setEnabled(True)
             self.generate_single_frame_btn.setText("Compute")
+
+    def _populate_selectors(self, result):
+        """Fill both view selectors with the products of the last frame."""
+        items = [("Detector frame – expected e⁻", "electrons"),
+                 ("Detector frame – photons", "photons"),
+                 ("Wavelength-coloured preview", "rgb"),
+                 ("Zeroth order only – e⁻", "order0")]
+        for feature in result.layers_by_feature:
+            name = "Continuum" if feature == "continuum" else f"Line: {self.hsi_catalogue_used.label(feature)}"
+            items.append((f"{name} – e⁻", f"feature:{feature}"))
+        items.append(("Extracted spectrum – tracked fragment", "spectrum"))
+        for selector, default in ((self.display_selector_left, "electrons"), (self.display_selector_right, "spectrum")):
+            previous = selector.currentData()
+            selector.blockSignals(True)
+            selector.clear()
+            for text, key in items:
+                selector.addItem(text, key)
+            idx = selector.findData(previous)
+            selector.setCurrentIndex(idx if idx >= 0 else max(selector.findData(default), 0))
+            selector.setEnabled(True)
+            selector.blockSignals(False)
+        self.update_display("left")
+        self.update_display("right")
     
     def check_debris_visibility_timeline(self):
         """Check debris visibility timeline"""
@@ -3828,300 +3516,87 @@ class PhotonConversionTab(QWidget):
                  print(f"Error updating debris list in Photon tab: {e}")
 
     def update_display(self, side):
-        """Update display based on selected emission type"""
-        if not self.computed_preview: return
-            
+        """Show the selected product (image or extracted spectrum) on one side"""
+        if not self.computed_preview or self.hsi_result is None:
+            return
         selector = self.display_selector_left if side == "left" else self.display_selector_right
+        stack = self.view_stack_left if side == "left" else self.view_stack_right
         image_view = self.imv_left if side == "left" else self.imv_right
-            
-        emission_type_key = selector.currentData()
-        current_image = self.result_images_preview.get(emission_type_key)
+        plot = self.plot_left if side == "left" else self.plot_right
 
+        key = selector.currentData()
+        if key == "spectrum":
+            stack.setCurrentWidget(plot)
+            cfg = self.hsi_result.config
+            meta = self.last_generation_metadata or {}
+            title = (f"Debris ID {meta.get('tracked_debris_id', '?')} – order "
+                     f"{int(self.spec_order.value()):+d}, ±{int(self.spec_halfwidth.value())} px")
+            draw_spectrum(plot, self.hsi_spectra, self.hsi_catalogue_used, self.hsi_result.meta.get("features", []),
+                          cfg, int(self.spec_order.value()) or 1, title=title)
+            return
+        stack.setCurrentWidget(image_view)
+        current_image = self.hsi_products.get(key)
         if current_image is not None:
-            image_view.setImage(current_image.copy(), autoLevels=True, autoRange=True)
-        else: 
+            image_view.setImage(display_array(current_image, self.log_display.isChecked()),
+                                autoLevels=True, autoRange=True)
+        else:
             image_view.clear()
-    
-    def save_results(self, which_view):
-        """Save computed photon map and result data to files with background illumination metadata, separate OI/Al parameters, and configurable output formats"""
-        if not self.computed_preview:
-            QMessageBox.warning(self, "No Results", "No results to save. Please generate a frame first.")
+
+    def save_hsi_frame(self):
+        """Save the last computed HSI frame with its tables, spectrum and metadata"""
+        if not self.computed_preview or self.hsi_result is None:
+            QMessageBox.warning(self, "No Results", "No results to save. Please compute a frame first.")
+            return
+        metadata = self.last_generation_metadata or {}
+
+        save_dir = QFileDialog.getExistingDirectory(self, "Select Output Directory for the HSI Frame", "")
+        if not save_dir:
+            return
+        save_dir = os.path.abspath(save_dir)
+        if not os.access(save_dir, os.W_OK):
+            QMessageBox.critical(self, "Permission Error", f"No write permission for directory: {save_dir}")
             return
 
-        if not hasattr(self, 'last_generation_metadata'):
-            QMessageBox.warning(self, "No Metadata", "No generation metadata available. Please generate a frame first.")
-            return
+        timestamp_str = QDateTime.currentDateTime().toString("yyyyMMdd_HHmmss")
+        sat_name_clean = _safe_filename(metadata.get("satellite_name", "satellite"))
+        background_suffix = "_withBG" if metadata.get("background_illumination", {}).get("enabled") else ""
+        base_filename = (f"hsi_frame_{sat_name_clean}_ID{metadata.get('tracked_debris_id', 'X')}"
+                         f"_t{float(metadata.get('target_timestep', 0)):.1f}{background_suffix}_{timestamp_str}")
 
-        # Check if at least one output format is selected
-        if not (self.output_numpy.isChecked() or self.output_fits.isChecked()):
-            QMessageBox.warning(self, "No Output Format", "Please select at least one output format (NumPy or FITS).")
-            return
-
-        view_map = {"left": (self.display_selector_left, "OI_emissions_atomic"), 
-                    "right": (self.display_selector_right, "combined_al")}
-        
-        views_to_save = [which_view] if which_view != "both" else ["left", "right"]
-        saved_any = False
-
-        for side in views_to_save:
-            selector, default_emission = view_map[side]
-            emission_key = selector.currentData() if selector.currentData() else default_emission
-            image_to_save = self.result_images_preview.get(emission_key)
-            data_to_save = self.result_data_preview.get(emission_key)
-
-            if image_to_save is None or data_to_save is None or data_to_save.empty:
-                QMessageBox.warning(self, "No Data", f"No data for '{selector.currentText() if selector.currentText() else emission_key}' to save.")
-                continue
-
-            save_dir = QFileDialog.getExistingDirectory(self, f"Select Output Directory for {side.title()} View", "")
-            if not save_dir: 
-                continue
-
-            # Convert to absolute path immediately
-            save_dir = os.path.abspath(save_dir)
-            print(f"Selected save directory (absolute): {save_dir}")
-            
-            # Verify directory exists and is writable
-            if not os.path.exists(save_dir):
-                QMessageBox.critical(self, "Directory Error", f"Selected directory does not exist: {save_dir}")
-                continue
-            
-            if not os.access(save_dir, os.W_OK):
-                QMessageBox.critical(self, "Permission Error", f"No write permission for directory: {save_dir}")
-                continue
-
-            timestamp_str = QDateTime.currentDateTime().toString("yyyyMMdd_HHmmss")
-            metadata = self.last_generation_metadata
-            sat_name_clean = metadata["satellite_name"].replace(" ", "_")
-            
-            if emission_key == "OI_emissions_atomic":
-                wavelength_str = f"OI_{int(metadata['wavelengths']['oi_nm']):.0f}_nm"
-            elif emission_key == "combined_al":
-                wavelength_str = f"AlI_combined_{int(metadata['wavelengths']['al_nm']):.0f}_nm"
-            else:
-                wavelength_str = f"{emission_key}_emission"
-            
-            background_suffix = "_withBG" if metadata["background_illumination"]["enabled"] else ""
-            format_suffix = ""
-            if self.output_numpy.isChecked() and self.output_fits.isChecked():
-                format_suffix = "_numpy_fits"
-            elif self.output_numpy.isChecked():
-                format_suffix = "_numpy"
-            elif self.output_fits.isChecked():
-                format_suffix = "_fits"
-            
-            base_filename = f"photon_map_{sat_name_clean}_{wavelength_str}_single_frame{background_suffix}{format_suffix}_{timestamp_str}"
-            
-            try:
-                # Save image array in selected formats
-                if self.output_numpy.isChecked():
-                    npy_path = os.path.join(save_dir, f"{base_filename}.npy")
-                    npy_path = os.path.abspath(npy_path)
-                    print(f"Saving NumPy array to: {npy_path}")
-                    np.save(npy_path, image_to_save)
-                    print(f"Successfully saved NumPy array: {npy_path}")
-                
-                if self.output_fits.isChecked():
-                    fits_path = os.path.join(save_dir, f"{base_filename}.fits")
-                    fits_path = os.path.abspath(fits_path)
-                    print(f"Saving FITS file to: {fits_path}")
-                    self._save_fits_file(save_dir, base_filename, image_to_save, emission_key, metadata)
-                    print(f"Successfully saved FITS file: {fits_path}")
-                
-                # Always save results CSV
-                csv_path = os.path.join(save_dir, f"{base_filename}_results.csv")
-                csv_path = os.path.abspath(csv_path)
-                print(f"Saving CSV results to: {csv_path}")
-                data_to_save.to_csv(csv_path, index=False)
-                print(f"Successfully saved CSV: {csv_path}")
-                
-                # Create electron map
-                H_px, W_px = metadata["sensor_params"]["H_px"], metadata["sensor_params"]["W_px"]
-                electron_map_gray = np.zeros((H_px, W_px), dtype=np.float64)
-                
-                for _, r_map in data_to_save.iterrows():
-                    u_idx, v_idx = int(round(r_map['u_px'])), int(round(r_map['v_px']))
-                    if 0 <= u_idx < W_px and 0 <= v_idx < H_px:
-                        electron_map_gray[v_idx, u_idx] += r_map['Electrons']
-                        
-                electron_map_path = os.path.join(save_dir, f"{base_filename}_electron_map.csv")
-                electron_map_path = os.path.abspath(electron_map_path)
-                print(f"Saving electron map to: {electron_map_path}")
-                np.savetxt(electron_map_path, electron_map_gray, delimiter=",", fmt='%.3e')
-                print(f"Successfully saved electron map: {electron_map_path}")
-
-                # Enhanced metadata with background illumination, separate OI/Al parameters, and output formats
-                file_metadata = {
-                    "satellite_name": metadata["satellite_name"],
-                    "tracked_debris_id": metadata["tracked_debris_id"],
-                    "debris_timestep_s": metadata["target_timestep"],
-                    "emission_type_selected": "OI (777.3 nm)" if emission_key == "OI_emissions_atomic" else "Combined AlI (396 nm avg)",
-                    "emission_data_key": emission_key,
-                    "satellite_position_ecef_m": metadata["positions"]["satellite_ecef_m"],
-                    "camera_look_at_point_ecef_m": metadata["positions"]["camera_look_at_ecef_m"],
-                    "aperture_diameter_m": metadata["sensor_params"]["aperture_diameter_m"],
-                    "focal_length_m": metadata["sensor_params"]["focal_length_input_m"],
-                    "pixel_pitch_um": metadata["sensor_params"]["pixel_pitch_um"],
-                    "sensor_width_px": metadata["sensor_params"]["W_px"],
-                    "sensor_height_px": metadata["sensor_params"]["H_px"],
-                    "exposure_time_s": metadata["sensor_params"]["exposure_time_s"],
-                    "quantum_efficiency_oi": metadata["sensor_params"]["quantum_efficiency_oi"],
-                    "quantum_efficiency_al": metadata["sensor_params"]["quantum_efficiency_al"],
-                    "filter_transmission_oi": metadata["sensor_params"]["filter_transmission_oi"],
-                    "filter_transmission_al": metadata["sensor_params"]["filter_transmission_al"],
-                    "effective_fov_diagonal_deg": metadata["sensor_params"]["fov_diag_deg"],
-                    "photons_wavelength_source_nm": metadata["wavelengths"]["oi_nm"] if emission_key == "OI_emissions_atomic" else metadata["wavelengths"]["al_nm"],
-                    "background_illumination": metadata["background_illumination"],
-                    "output_formats": metadata["output_formats"],
-                    "generation_timestamp": timestamp_str,
-                    "total_debris_at_timestep_in_data": metadata["stats"]["timestep_data_total"],
-                    "visible_debris_points_in_frame": metadata["stats"]["visible_count"],
-                    "saved_to_directory": save_dir
-                }
-                
-                metadata_path = os.path.join(save_dir, f"{base_filename}_metadata.json")
-                metadata_path = os.path.abspath(metadata_path)
-                print(f"Saving metadata to: {metadata_path}")
-                with open(metadata_path, 'w') as f:
-                    json.dump(file_metadata, f, indent=2)
-                print(f"Successfully saved metadata: {metadata_path}")
-                
-                if which_view != "both":
-                    background_info = ""
-                    if metadata["background_illumination"]["enabled"]:
-                        background_info = f"\nBackground: {metadata['background_illumination']['electrons_per_pixel']:.3f} e⁻/pixel"
-                    
-                    # Get the parameters used for this specific emission type
-                    if emission_key == "OI_emissions_atomic":
-                        param_info = f"\nOI Parameters: QE={metadata['sensor_params']['quantum_efficiency_oi']:.3f}, Filter={metadata['sensor_params']['filter_transmission_oi']:.3f}"
-                    else:
-                        param_info = f"\nAl Parameters: QE={metadata['sensor_params']['quantum_efficiency_al']:.3f}, Filter={metadata['sensor_params']['filter_transmission_al']:.3f}"
-                    
-                    format_info = f"\nOutput formats: NumPy={'SAVED' if self.output_numpy.isChecked() else 'SKIPPED'}, FITS={'SAVED' if self.output_fits.isChecked() else 'SKIPPED'}"
-                    
-                    QMessageBox.information(self, "File Saved", 
-                                          f"{side.title()} view saved successfully!\n\n"
-                                          f"Files saved to: {save_dir}\n"
-                                          f"Base name: {base_filename}{background_info}{param_info}{format_info}")
-                saved_any = True
-                
-            except Exception as e:
-                import traceback
-                error_msg = traceback.format_exc()
-                print(f"Error saving {side} view: {error_msg}")
-                QMessageBox.critical(self, "Save Error", f"Error saving {side} view: {str(e)}")
-        
-        if which_view == "both" and saved_any:
-            background_info = ""
-            param_info = ""
-            format_info = ""
-            if hasattr(self, 'last_generation_metadata'):
-                metadata = self.last_generation_metadata
-                if metadata["background_illumination"]["enabled"]:
-                    bg_data = metadata["background_illumination"]
-                    background_info = f"\nBackground illumination: {bg_data['electrons_per_pixel']:.3f} e⁻/pixel"
-                
-                param_info = f"\nSeparate parameters: OI QE={metadata['sensor_params']['quantum_efficiency_oi']:.3f}/Filter={metadata['sensor_params']['filter_transmission_oi']:.3f}, Al QE={metadata['sensor_params']['quantum_efficiency_al']:.3f}/Filter={metadata['sensor_params']['filter_transmission_al']:.3f}"
-                
-                format_info = f"\nOutput formats: NumPy={'SAVED' if self.output_numpy.isChecked() else 'SKIPPED'}, FITS={'SAVED' if self.output_fits.isChecked() else 'SKIPPED'}"
-            
-            QMessageBox.information(self, "Files Saved", f"Both views saved successfully to their respective directories.{background_info}{param_info}{format_info}")
-
-    def _save_fits_file(self, save_dir, base_filename, image_array, emission_key, metadata):
-        """Save image array as FITS file with proper 2D format"""
         try:
-            from astropy.io import fits
-            
-            # Convert 3D RGB to 2D grayscale for FITS compatibility
-            if len(image_array.shape) == 3:
-                # Use luminance formula: 0.299*R + 0.587*G + 0.114*B
-                grayscale_image = (0.299 * image_array[:, :, 0] + 
-                                 0.587 * image_array[:, :, 1] + 
-                                 0.114 * image_array[:, :, 2])
-                print(f"  Converting 3D RGB {image_array.shape} to 2D grayscale {grayscale_image.shape}")
-            else:
-                grayscale_image = image_array
-            
-            # Create minimal FITS header with only ASCII-safe content - no comments to avoid issues
-            header = fits.Header()
-            header['CREATED'] = Time.now().iso
-            header['SOFTWARE'] = 'ESA_Viewer'
-            header['UNITS'] = 'electrons'
-            header['IMGTYPE'] = '2D_grayscale'  # Indicate this is 2D converted from RGB
-            
-            # Add sensor parameters - values only, no comments
-            header['APERTURE'] = metadata["sensor_params"]["aperture_diameter_m"]
-            header['FOCALLEN'] = metadata["sensor_params"]["focal_length_input_m"]
-            header['PIXPITCH'] = metadata["sensor_params"]["pixel_pitch_um"]  # Value only, no units in comment
-            header['EXPOSURE'] = metadata["sensor_params"]["exposure_time_s"]
-            header['SENSW'] = metadata["sensor_params"]["W_px"]
-            header['SENSH'] = metadata["sensor_params"]["H_px"]
-            header['FOVDIAG'] = metadata["sensor_params"]["fov_diag_deg"]
-            
-            # Add emission-specific parameters
-            if 'OI' in emission_key:
-                header['EMISSION'] = 'OI_atomic'
-                header['WAVELEN'] = metadata["wavelengths"]["oi_nm"]
-                header['QE'] = metadata["sensor_params"]["quantum_efficiency_oi"]
-                header['FILTERTX'] = metadata["sensor_params"]["filter_transmission_oi"]
-            else:
-                header['EMISSION'] = 'AlI_combined'
-                header['WAVELEN'] = metadata["wavelengths"]["al_nm"]
-                header['QE'] = metadata["sensor_params"]["quantum_efficiency_al"]
-                header['FILTERTX'] = metadata["sensor_params"]["filter_transmission_al"]
-            
-            # Add satellite and debris information
-            header['SATELLITE'] = metadata["satellite_name"]
-            header['DEBRIS_ID'] = metadata["tracked_debris_id"]
-            header['TIMESTEP'] = metadata["target_timestep"]
-            
-            # Add coordinate information
-            header['COORDSYS'] = 'ECI_to_ECEF_WGS84'
-            header['SAT_X'] = metadata["positions"]["satellite_ecef_m"][0]
-            header['SAT_Y'] = metadata["positions"]["satellite_ecef_m"][1]
-            header['SAT_Z'] = metadata["positions"]["satellite_ecef_m"][2]
-            header['TGT_X'] = metadata["positions"]["camera_look_at_ecef_m"][0]
-            header['TGT_Y'] = metadata["positions"]["camera_look_at_ecef_m"][1]
-            header['TGT_Z'] = metadata["positions"]["camera_look_at_ecef_m"][2]
-            
-            # Add background illumination info
-            header['BKGD_EN'] = metadata["background_illumination"]["enabled"]
-            if metadata["background_illumination"]["enabled"]:
-                header['BKGD_RAD'] = metadata["background_illumination"]["radiance_W_per_sr"]
-                header['BKGD_EPX'] = metadata["background_illumination"]["electrons_per_pixel"]
-            
-            # Add analysis statistics
-            header['VIS_CNT'] = metadata["stats"]["visible_count"]
-            header['TOT_DEB'] = metadata["stats"]["timestep_data_total"]
-            
-            # Add output format information
-            header['OUT_NPY'] = metadata["output_formats"]["numpy_enabled"]
-            header['OUT_FITS'] = metadata["output_formats"]["fits_enabled"]
-            
-            # Create HDU and save with absolute path - use 2D grayscale image
-            hdu = fits.PrimaryHDU(grayscale_image, header=header)
-            hdul = fits.HDUList([hdu])
-            fits_path = os.path.join(save_dir, f"{base_filename}.fits")
-            fits_path = os.path.abspath(fits_path)  # Ensure absolute path
-            hdul.writeto(fits_path, overwrite=True)
-            hdul.close()
-            
-            print(f"Saved 2D FITS file: {fits_path}")
-            print(f"  Image dimensions: {grayscale_image.shape}")
-            print(f"  Data range: {grayscale_image.min():.3e} to {grayscale_image.max():.3e} electrons")
-            
-        except ImportError:
-            print(f"ERROR: astropy not available for FITS output. Cannot save {base_filename}.fits")
-            print(f"Install astropy with: pip install astropy")
-            QMessageBox.warning(self, "FITS Export Error", 
-                              f"Astropy library not available for FITS export.\n"
-                              f"Please install astropy to enable FITS output:\n"
-                              f"pip install astropy")
+            run_meta = dict(metadata, generation_timestamp=timestamp_str, saved_to_directory=save_dir)
+            written = save_frame_products(self.hsi_result, save_dir, base_filename, metadata=run_meta,
+                                          save_npy=self.output_numpy.isChecked(),
+                                          save_fits=self.output_fits.isChecked(),
+                                          spectrum=self.hsi_spectrum_table,
+                                          fits_extra=self._fits_extra(metadata))
+            if self.hsi_results_df is not None:
+                results_path = os.path.join(save_dir, f"{base_filename}{HSI_TAG}_results.csv")
+                self.hsi_results_df.to_csv(results_path, index=False)
+                written.append(results_path)
+            print("Saved HSI frame files:\n  " + "\n  ".join(written))
+            QMessageBox.information(self, "Files Saved",
+                                    f"HSI frame saved to:\n{save_dir}\n\n" +
+                                    "\n".join(os.path.basename(p) for p in written))
         except Exception as e:
-            print(f"ERROR saving FITS file {base_filename}.fits: {e}")
             import traceback
-            traceback.print_exc()  # Print full traceback for debugging
-            QMessageBox.critical(self, "FITS Save Error", f"Error saving FITS file: {str(e)}")
+            print(f"Error saving HSI frame: {traceback.format_exc()}")
+            QMessageBox.critical(self, "Save Error", f"Error saving HSI frame: {str(e)}")
+
+    @staticmethod
+    def _fits_extra(metadata):
+        """FITS keywords describing the observation geometry"""
+        cards = {"SATELLIT": metadata.get("satellite_name", ""),
+                 "DEBRISID": metadata.get("tracked_debris_id", -1),
+                 "TIMESTEP": metadata.get("target_timestep", 0.0),
+                 "COORDSYS": "ECI_to_ECEF_WGS84"}
+        pos = metadata.get("positions", {})
+        for prefix, key in (("SAT", "satellite_ecef_m"), ("TGT", "camera_look_at_ecef_m")):
+            vec = pos.get(key)
+            if vec:
+                for axis, value in zip("XYZ", vec):
+                    cards[f"{prefix}_{axis}"] = value
+        return cards
 # ----------------------------------------------------------------------
 # Visibility Analysis Tab with Coordinate System and UTC Timestamps
 # ----------------------------------------------------------------------

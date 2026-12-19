@@ -14,3 +14,4 @@ pyxel_sim==2.11.2
 PyYAML==6.0.2
 numba==0.61.2
 pillow==11.3.0
+xarray==2025.7.0

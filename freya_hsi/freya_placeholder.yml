@@ -1,0 +1,68 @@
+# =====================================================================
+# Freya slitless hyperspectral camera  -  PLACEHOLDER parameters
+# =====================================================================
+# Every value marked PLACEHOLDER must be replaced with the numbers from the
+# Czech partners (grating, lens, sensor).  Set `status: final` once they are.
+# While status is not "final" the GUIs show a warning banner.
+#
+# Ideal optical system (no aberrations) as agreed for phase 1: the PSF is the
+# diffraction-limited core for the given f-number (+ optional extra blur).
+# =====================================================================
+name: Freya slitless HSI
+status: placeholder
+notes: >
+  Lens and sensor geometry copied from the DebriSim GUI defaults.
+  Grating 300 lines/mm and blaze 550 nm are illustrative only.
+  QE is a two-point curve through the old OI (0.3 @ 777 nm) and Al (0.7 @ 395 nm)
+  values so results stay comparable with the filter-imager version.
+
+optics:
+  aperture_diameter_m: 0.04        # PLACEHOLDER
+  focal_length_m: 0.05             # PLACEHOLDER
+  # Lens + window transmission vs wavelength (no narrow-band filters in a slitless HSI).
+  # Add an order-sorting / band-limiting filter here if Freya has one.
+  transmission: 1.0                # PLACEHOLDER (ideal optics)
+  psf_model: diffraction           # diffraction-limited core (ideal optics) | none
+  extra_blur_sigma_px: 0.0         # extra Gaussian blur, e.g. defocus or jitter [px]
+
+grating:
+  groove_density_lpmm: 300         # PLACEHOLDER
+  # collimated = grating in front of the lens (objective grating), uses the focal length
+  # converging = grating in the converging beam, uses grating_to_sensor_m
+  placement: collimated            # PLACEHOLDER (ask partners)
+  grating_to_sensor_m: 0.0         # only used for placement: converging
+  # Direction of the +1 order on the sensor, measured from +u (along a row, increasing
+  # column index) towards +v (down a column, increasing row index).  90 = along the
+  # long (2392 px) axis.
+  dispersion_angle_deg: 90         # PLACEHOLDER (ask partners)
+  orders: [-1, 0, 1, 2]            # orders that are simulated
+  # Order efficiency model:
+  #   blaze    - scalar blazed-grating model: peak * sinc^2(m - m_B * lambda_B / lambda)
+  #   constant - fixed efficiency per order (constant_efficiency)
+  #   table    - measured curves per order (efficiency_table)
+  efficiency_model: blaze
+  blaze_wavelength_nm: 550         # PLACEHOLDER
+  blaze_order: 1
+  peak_efficiency: 0.8             # PLACEHOLDER (typical peak absolute efficiency)
+  constant_efficiency: {-1: 0.05, 0: 0.10, 1: 0.60, 2: 0.05}   # PLACEHOLDER
+  # efficiency_table:              # use with efficiency_model: table
+  #   wavelength_nm: [400, 550, 800]
+  #   orders:
+  #     0:  [0.15, 0.05, 0.15]
+  #     1:  [0.55, 0.75, 0.55]
+  #     -1: [0.05, 0.03, 0.05]
+
+sensor:
+  pixel_pitch_um: 15.04            # PLACEHOLDER
+  width_px: 1596                   # PLACEHOLDER (columns, u axis)
+  height_px: 2392                  # PLACEHOLDER (rows, v axis)
+  quantum_efficiency:              # PLACEHOLDER - replace with the datasheet curve
+    wavelength_nm: [395.0, 777.3]
+    value: [0.70, 0.30]
+  shutter: unknown                 # PLACEHOLDER: global | rolling (not simulated yet)
+
+simulation:
+  wavelength_min_nm: 350           # band used for continua and the extracted spectrum
+  wavelength_max_nm: 1000
+  continuum_samples_per_px: 2      # spectral samples per pixel along the trace (continua only)
+  pointing_offset_px: 0            # move the tracked target along the dispersion axis [px]

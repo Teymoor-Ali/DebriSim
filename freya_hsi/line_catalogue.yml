@@ -1,0 +1,113 @@
+# =====================================================================
+# Emission line catalogue for the Freya HSI simulator
+# =====================================================================
+# Each key is a column name in the emissions file (TITAN output).  The column
+# holds the total radiant intensity of that feature in W/sr.  The intensity is
+# split over the listed components with the given weights (normalised to 1).
+#
+# Wavelengths are VACUUM wavelengths (the instrument is in space).  NIST air
+# values are ~0.11 nm (at 395 nm) and ~0.21 nm (at 777 nm) shorter - well below
+# one pixel at the placeholder dispersion.
+#
+# To add a species: add a block whose key matches the column name in your file.
+# Columns that look like emissions but are not listed here are ignored with a warning.
+# =====================================================================
+lines:
+  OI_emissions_atomic:
+    label: "O I 777 triplet"
+    wavelengths_nm: [777.408, 777.631, 777.753]
+    # optically thin, weights ~ g_k * A_ki (g = 7, 5, 3; equal A)
+    weights: [7, 5, 3]
+
+  AlI_1_emissions_atomic:
+    label: "Al I 394.5"
+    wavelengths_nm: [394.512]
+
+  AlI_2_emissions_atomic:
+    label: "Al I 396.3"
+    wavelengths_nm: [396.264]
+
+  # ---- lines seen by FREYA in meteor spectra + spacecraft materials ------
+  # Proposed column names: rename the keys to match the emissions file.  Entries
+  # whose column is absent from the file are simply not rendered.
+  # Weights ~ g_k * A_ki from NIST (approximate).  Lines below 300 nm are only
+  # visible above the ozone layer (FREYA optics: 230-950 nm).
+  MgII_emissions_atomic:
+    label: "Mg II 280"
+    wavelengths_nm: [279.635, 280.353]
+    weights: [2, 1]
+
+  MgI_285_emissions_atomic:
+    label: "Mg I 285.3"
+    wavelengths_nm: [285.297]
+
+  AlI_UV_emissions_atomic:
+    label: "Al I 308/309 (UV)"     # seen in the MORANA Geminid spectrum
+    wavelengths_nm: [308.305, 309.361, 309.374]
+    weights: [2.35, 4.37, 0.46]
+
+  CuI_emissions_atomic:
+    label: "Cu I 325/327"          # spacecraft wiring
+    wavelengths_nm: [324.848, 327.490]
+    weights: [2, 1]
+
+  MgI_383_emissions_atomic:
+    label: "Mg I 383 triplet"
+    wavelengths_nm: [383.044, 383.339, 383.938]
+    weights: [1, 3, 5]
+
+  CaII_emissions_atomic:
+    label: "Ca II H&K"             # K 393.5 is 1 nm from Al I 394.5
+    wavelengths_nm: [393.478, 396.959]
+    weights: [2, 1]
+
+  CaI_emissions_atomic:
+    label: "Ca I 422.8"
+    wavelengths_nm: [422.792]
+
+  CrI_emissions_atomic:
+    label: "Cr I 425-429"
+    wavelengths_nm: [425.553, 427.600, 429.093]
+    weights: [9, 7, 5]
+
+  MgI_517_emissions_atomic:
+    label: "Mg I b 517"
+    wavelengths_nm: [516.876, 517.412, 518.505]
+    weights: [1, 3, 5]
+
+  NaI_emissions_atomic:
+    label: "Na I D"
+    wavelengths_nm: [589.158, 589.756]
+    weights: [2, 1]
+
+  SiII_emissions_atomic:
+    label: "Si II 635/637"
+    wavelengths_nm: [634.886, 637.313]
+    weights: [2, 1]
+
+  LiI_emissions_atomic:
+    label: "Li I 671"
+    wavelengths_nm: [670.961, 670.976]
+    weights: [2, 1]
+
+  NI_746_emissions_atomic:
+    label: "N I 742-747"           # excited air (meteor / shock layer)
+    wavelengths_nm: [742.568, 744.434, 747.037]
+    weights: [1, 2, 3]
+
+  KI_emissions_atomic:
+    label: "K I 767/770"
+    wavelengths_nm: [766.701, 770.108]
+    weights: [2, 1]
+
+  OI_845_emissions_atomic:
+    label: "O I 845"               # excited air
+    wavelengths_nm: [844.857, 844.868, 844.908]
+    weights: [1, 5, 3]
+
+# Optional thermal (grey-body) continuum.  If the emissions or debris file has
+# these columns, a continuum is added for every fragment with T > 0 and area > 0.
+continuum_columns:
+  temperature_K: Temperature_K
+  area_m2: Emitting_area_m2        # projected emitting area seen by the camera
+  emissivity: Emissivity           # optional, defaults to 1
